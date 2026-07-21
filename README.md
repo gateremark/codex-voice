@@ -136,6 +136,7 @@ Codex for conversation and tool authority.
 ## Documentation
 
 - [Complete stack and phased delivery](Docs/TECH_STACK.md)
+- [Conversational voice quality architecture](Docs/VOICE_QUALITY.md)
 - [Pinned runtime preflight](Docs/Preflight/runtime.md)
 - [Redacted Calendar connector proof](Docs/Preflight/calendar-connector.jsonl)
 - [Generated protocol schemas](ProtocolSchemas/codex-0.145.0-alpha.27/)
@@ -144,12 +145,14 @@ Codex for conversation and tool authority.
 
 1. Manually exercise microphone permission, real push-to-talk, device changes,
    sleep/wake, and interruption on the target Mac.
-2. Add a local wake provider only after the push-to-talk loop is stable; retain
-   the global shortcut permanently.
-3. Add concise earcons/working audio with capture/TTS exclusion tests.
-4. Expand recorded approval fixtures and App Server transport tests.
-5. Add Developer ID signing/notarization for distribution.
-6. Benchmark optional Azure Speech only if local quality requires it.
+2. Add OpenAI streamed TTS behind a provider boundary, retaining immediate
+   Apple speech fallback.
+3. Enable voice-processing I/O and verify full-duplex barge-in before adding a
+   local wake provider; retain the global shortcut permanently.
+4. Pilot turn-aware STT and A/B natural voices using recorded Codex responses.
+5. Add concise earcons/working audio with capture/TTS exclusion tests.
+6. Expand recorded approval fixtures and App Server transport tests.
+7. Add Developer ID signing/notarization for distribution.
 
 ## Build Week collaboration
 
