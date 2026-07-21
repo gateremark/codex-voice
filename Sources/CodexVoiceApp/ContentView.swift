@@ -158,6 +158,9 @@ struct ContentView: View {
                 Text(model.hotKeyStatus)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                Text("Tap the microphone to start or stop listening.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Text("Audio stays local; Codex remains the only task authority.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -176,22 +179,23 @@ struct ContentView: View {
     }
 
     private var pttButton: some View {
-        ZStack {
-            Circle()
-                .fill(model.isListening ? Color.red : Color.cyan)
-            Image(systemName: model.isListening ? "stop.fill" : "mic.fill")
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(.black)
+        Button {
+            model.togglePushToTalk()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(model.isListening ? Color.red : Color.cyan)
+                Image(systemName: model.isListening ? "stop.fill" : "mic.fill")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(.black)
+            }
+            .frame(width: 58, height: 58)
+            .shadow(color: (model.isListening ? Color.red : Color.cyan).opacity(0.35), radius: 16)
+            .contentShape(Circle())
         }
-        .frame(width: 58, height: 58)
-        .shadow(color: (model.isListening ? Color.red : Color.cyan).opacity(0.35), radius: 16)
-        .contentShape(Circle())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in model.beginPushToTalk() }
-                .onEnded { _ in model.endPushToTalk() }
-        )
-        .help("Hold to speak")
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.isListening ? "Stop listening" : "Start listening")
+        .help(model.isListening ? "Stop listening" : "Start listening")
     }
 
     private var composer: some View {

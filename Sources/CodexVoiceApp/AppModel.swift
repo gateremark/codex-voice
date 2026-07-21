@@ -339,6 +339,14 @@ final class AppModel: ObservableObject {
         audio.stopPushToTalk()
     }
 
+    func togglePushToTalk() {
+        if audio.isListening || wantsPushToTalk {
+            endPushToTalk()
+        } else {
+            beginPushToTalk()
+        }
+    }
+
     func answerApproval(accept: Bool) {
         guard let approval = pendingApproval, let client else { return }
         pendingApproval = nil
