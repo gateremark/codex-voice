@@ -158,7 +158,7 @@ struct ContentView: View {
                 Text(model.hotKeyStatus)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Text("Tap the microphone to start or stop listening.")
+                Text("Tap to listen; Codex sends after a short silence.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("Audio stays local; Codex remains the only task authority.")

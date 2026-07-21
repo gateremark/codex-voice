@@ -31,7 +31,13 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     private var inputTapInstalled = false
     private var recognitionRequestEnded = false
     private var recognitionGeneration: UInt64 = 0
+    private var latestTranscript = ""
+    private var silenceEndpointTask: Task<Void, Never>?
+    private var finalizationFallbackTask: Task<Void, Never>?
     private var currentUtteranceID: ObjectIdentifier?
+
+    private let silenceEndpointNanoseconds: UInt64 = 1_600_000_000
+    private let finalizationFallbackNanoseconds: UInt64 = 1_200_000_000
 
     public init(
         localeIdentifier: String = "en-US",
@@ -127,6 +133,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
 
         recognitionRequest = request
         recognitionRequestEnded = false
+        latestTranscript = ""
         let sessionGeneration = recognitionGeneration
 
         recognitionTask = speechRecognizer.recognitionTask(with: request) {
@@ -173,7 +180,9 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
 
     public func stopPushToTalk() {
         guard recognitionRequest != nil else { return }
+        let sessionGeneration = recognitionGeneration
         stopCaptureAndEndAudio()
+        scheduleFinalizationFallback(generation: sessionGeneration)
     }
 
     public func cancelRecognition() {
@@ -213,13 +222,18 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         guard generation == recognitionGeneration else { return }
 
         let transcript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let transcript, !transcript.isEmpty {
+            latestTranscript = transcript
+        }
+
         if isFinal {
+            let finalTranscript = Self.nonEmpty(transcript) ?? Self.nonEmpty(latestTranscript)
             // Tear down before invoking app code so a callback may safely start
             // the next session without this completion invalidating it.
             recognitionGeneration &+= 1
             invalidateRecognitionSession(cancelTask: false)
-            if let transcript, !transcript.isEmpty {
-                onFinalTranscript?(transcript)
+            if let finalTranscript {
+                onFinalTranscript?(finalTranscript)
             } else {
                 onError?(.noSpeechDetected)
             }
@@ -227,14 +241,22 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         }
 
         if let errorDescription {
+            let finalTranscript = recognitionRequestEnded
+                ? Self.nonEmpty(latestTranscript)
+                : nil
             recognitionGeneration &+= 1
             invalidateRecognitionSession(cancelTask: false)
-            onError?(.recognitionFailed(description: errorDescription))
+            if let finalTranscript {
+                onFinalTranscript?(finalTranscript)
+            } else {
+                onError?(.recognitionFailed(description: errorDescription))
+            }
             return
         }
 
         if let transcript, !transcript.isEmpty {
             onPartialTranscript?(transcript)
+            scheduleSilenceEndpoint(generation: generation)
         }
     }
 
@@ -254,6 +276,10 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     }
 
     private func invalidateRecognitionSession(cancelTask: Bool) {
+        silenceEndpointTask?.cancel()
+        finalizationFallbackTask?.cancel()
+        silenceEndpointTask = nil
+        finalizationFallbackTask = nil
         stopCaptureAndEndAudio()
         if cancelTask {
             recognitionTask?.cancel()
@@ -261,6 +287,54 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         recognitionTask = nil
         recognitionRequest = nil
         recognitionRequestEnded = false
+        latestTranscript = ""
+    }
+
+    private func scheduleSilenceEndpoint(generation: UInt64) {
+        silenceEndpointTask?.cancel()
+        silenceEndpointTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.sleep(nanoseconds: silenceEndpointNanoseconds)
+            } catch {
+                return
+            }
+            guard generation == recognitionGeneration,
+                  isListening,
+                  !latestTranscript.isEmpty
+            else { return }
+            stopPushToTalk()
+        }
+    }
+
+    private func scheduleFinalizationFallback(generation: UInt64) {
+        finalizationFallbackTask?.cancel()
+        finalizationFallbackTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await Task.sleep(nanoseconds: finalizationFallbackNanoseconds)
+            } catch {
+                return
+            }
+            guard generation == recognitionGeneration,
+                  recognitionRequest != nil
+            else { return }
+
+            let finalTranscript = Self.nonEmpty(latestTranscript)
+            recognitionGeneration &+= 1
+            invalidateRecognitionSession(cancelTask: true)
+            if let finalTranscript {
+                onFinalTranscript?(finalTranscript)
+            } else {
+                onError?(.noSpeechDetected)
+            }
+        }
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func setListening(_ listening: Bool) {
