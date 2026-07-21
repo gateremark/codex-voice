@@ -71,6 +71,8 @@ final class AppModel: ObservableObject {
     @Published var recentEvents: [String] = []
     @Published var pendingApproval: ApprovalPrompt?
     @Published var hotKeyStatus = "⌃⌥Space push-to-talk"
+    @Published var handsFreeEnabled = false
+    @Published private(set) var conversationPhase: ConversationPhase = .dormant
 
     let audio = AudioCoordinator()
 
@@ -85,18 +87,56 @@ final class AppModel: ObservableObject {
     private var wantsPushToTalk = false
     private var isStartingListening = false
     private var lastNarrationAt = Date.distantPast
+    private var conversationSession = ConversationSessionReducer()
+    private var conversationTimerTask: Task<Void, Never>?
+    private var conversationListeningTask: Task<Void, Never>?
+    private var conversationSpeechEpoch: UInt64?
+    private var activeListeningEpoch: UInt64?
+    private var activeListeningPurpose: ListeningPurpose?
+    private var currentCaptureHasPartial = false
+    private var currentCaptureIntentHandled = false
+    private var deferredNarration: VoiceTraceEntry?
+    private var queuedStartTurnUtterance: String?
+    private var interruptWhenTurnStarts = false
+    private var interruptedTurnIDs: Set<String> = []
+
+    var conversationStatusLabel: String {
+        guard handsFreeEnabled else { return "Push-to-talk" }
+        switch conversationPhase {
+        case .dormant:
+            return "Hands-free sleeping"
+        case .engaged:
+            return "Hands-free awake"
+        case let .listening(purpose):
+            switch purpose {
+            case .initialCommand: return "Listening for a command"
+            case .correction: return "Listening for corrections"
+            case .followUp: return "Listening for a follow-up"
+            }
+        case .coolingDown:
+            return "Avoiding speaker echo"
+        }
+    }
+
+    var isHandsFreeAwake: Bool {
+        handsFreeEnabled && conversationPhase != .dormant
+    }
 
     init() {
         workspacePath = Self.defaultWorkspacePath()
 
         audio.onPartialTranscript = { [weak self] text in
-            self?.liveTranscript = text
+            self?.handlePartialVoiceTranscript(text)
         }
         audio.onFinalTranscript = { [weak self] text in
             guard let self else { return }
             self.liveTranscript = text
             self.prompt = text
-            self.handleFinalVoiceTranscript(text)
+            if self.handsFreeEnabled {
+                self.handleHandsFreeFinalTranscript(text)
+            } else {
+                self.handleFinalVoiceTranscript(text)
+            }
         }
         audio.onListeningChanged = { [weak self] listening in
             self?.isListening = listening
@@ -105,10 +145,23 @@ final class AppModel: ObservableObject {
             }
         }
         audio.onSpeakingChanged = { [weak self] speaking in
-            self?.isSpeaking = speaking
+            guard let self else { return }
+            self.isSpeaking = speaking
+            if !speaking,
+               self.handsFreeEnabled,
+               let epoch = self.conversationSpeechEpoch {
+                self.conversationSpeechEpoch = nil
+                self.reduceConversation(.speechFinished(epoch: epoch))
+            }
         }
         audio.onError = { [weak self] error in
-            self?.statusText = error.localizedDescription
+            guard let self else { return }
+            self.statusText = error.localizedDescription
+            if self.handsFreeEnabled,
+               case .listening = self.conversationPhase,
+               let epoch = self.activeListeningEpoch {
+                self.reduceConversation(.listeningTimedOut(epoch: epoch))
+            }
         }
     }
 
@@ -117,8 +170,8 @@ final class AppModel: ObservableObject {
         prepared = true
 
         let hotKey = GlobalHotKey(
-            onPress: { [weak self] in self?.beginPushToTalk() },
-            onRelease: { [weak self] in self?.endPushToTalk() }
+            onPress: { [weak self] in self?.handleHotKeyPress() },
+            onRelease: { [weak self] in self?.handleHotKeyRelease() }
         )
         self.hotKey = hotKey
         do {
@@ -165,6 +218,11 @@ final class AppModel: ObservableObject {
             return
         }
 
+        isWorking = true
+        if handsFreeEnabled {
+            reduceConversation(.agentPhaseChanged(.working))
+        }
+
         Task {
             do {
                 try await ensureConnected()
@@ -174,7 +232,6 @@ final class AppModel: ObservableObject {
                 prompt = ""
                 liveTranscript = ""
                 statusText = "Sending instruction to Codex…"
-                isWorking = true
 
                 let turn = try await client.startTurn(
                     threadID: thread.id,
@@ -188,8 +245,7 @@ final class AppModel: ObservableObject {
                         )
                     )
                 )
-                activeTurn = turn
-                activeTurnID = turn.id
+                didStartTurn(turn)
 
                 let outcome = try await client.waitForTurnCompletion(turnID: turn.id)
                 handleOutcome(outcome)
@@ -197,6 +253,11 @@ final class AppModel: ObservableObject {
                 isWorking = false
                 activeTurn = nil
                 activeTurnID = nil
+                interruptWhenTurnStarts = false
+                queuedStartTurnUtterance = nil
+                if handsFreeEnabled {
+                    reduceConversation(.agentPhaseChanged(.failed))
+                }
                 statusText = error.localizedDescription
             }
         }
@@ -206,6 +267,10 @@ final class AppModel: ObservableObject {
         guard !isWorking else {
             statusText = "Finish or stop the active turn before starting a Calendar request."
             return
+        }
+        isWorking = true
+        if handsFreeEnabled {
+            reduceConversation(.agentPhaseChanged(.working))
         }
         Task {
             do {
@@ -223,7 +288,6 @@ final class AppModel: ObservableObject {
                 }
 
                 finalResponse = ""
-                isWorking = true
                 let turn = try await client.startTurn(
                     threadID: thread.id,
                     inputs: [
@@ -240,14 +304,18 @@ final class AppModel: ObservableObject {
                         sandbox: .readOnly(networkAccess: false)
                     )
                 )
-                activeTurn = turn
-                activeTurnID = turn.id
+                didStartTurn(turn)
                 let outcome = try await client.waitForTurnCompletion(turnID: turn.id)
                 handleOutcome(outcome)
             } catch {
                 isWorking = false
                 activeTurn = nil
                 activeTurnID = nil
+                interruptWhenTurnStarts = false
+                queuedStartTurnUtterance = nil
+                if handsFreeEnabled {
+                    reduceConversation(.agentPhaseChanged(.failed))
+                }
                 statusText = error.localizedDescription
             }
         }
@@ -293,12 +361,84 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func handlePartialVoiceTranscript(_ text: String) {
+        liveTranscript = text
+        guard handsFreeEnabled else { return }
+
+        // Initial/follow-up timeouts are no-speech timers. Once the user has
+        // begun talking, AudioCoordinator's silence endpoint owns completion.
+        conversationTimerTask?.cancel()
+        conversationTimerTask = nil
+        currentCaptureHasPartial = true
+        guard !currentCaptureIntentHandled,
+              let intent = strictVoiceIntent(in: text)
+        else { return }
+
+        currentCaptureIntentHandled = true
+        prompt = ""
+        reduceConversation(.userIntent(intent, turnAvailability: turnAvailability))
+    }
+
+    private func handleHandsFreeFinalTranscript(_ text: String) {
+        let intentWasHandledFromPartial = currentCaptureIntentHandled
+        currentCaptureHasPartial = false
+        currentCaptureIntentHandled = false
+        activeListeningEpoch = nil
+        activeListeningPurpose = nil
+        prompt = ""
+
+        if !intentWasHandledFromPartial {
+            let intent = strictVoiceIntent(in: text) ?? .utterance(text)
+            reduceConversation(.userIntent(intent, turnAvailability: turnAvailability))
+        }
+        // A terminal response deferred behind this capture is now obsolete:
+        // the user's newer utterance has already been routed on the same
+        // thread (or as a new turn after terminal completion).
+        if deferredNarration?.dialoguePhase == .finalResponse {
+            deferredNarration = nil
+        }
+        flushDeferredNarrationAfterCapture()
+    }
+
+    private func strictVoiceIntent(in text: String) -> ConversationUserIntent? {
+        let normalized = text
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+
+        if ["stop", "cancel", "stop codex", "hey codex stop"].contains(normalized) {
+            return .stop
+        }
+        if ["go to sleep", "codex go to sleep", "hey codex go to sleep"].contains(normalized) {
+            return .sleep
+        }
+        return nil
+    }
+
+    private var turnAvailability: ConversationTurnAvailability {
+        if activeTurn != nil { return .active }
+        if isWorking { return .starting }
+        return .idle
+    }
+
     func stopActiveTask() {
+        if handsFreeEnabled {
+            reduceConversation(.userIntent(.stop, turnAvailability: turnAvailability))
+            if activeTurn == nil, !isWorking {
+                statusText = "Nothing is currently running."
+            }
+            return
+        }
+
         audio.stopSpeaking()
+        interruptActiveTurnOnce()
+    }
+
+    private func interruptActiveTurnOnce() {
         guard let client, let activeTurn else {
             statusText = "Nothing is currently running."
             return
         }
+        guard interruptedTurnIDs.insert(activeTurn.id).inserted else { return }
 
         statusText = "Stopping after Codex confirms interruption…"
         Task {
@@ -308,9 +448,76 @@ final class AppModel: ObservableObject {
                     turnID: activeTurn.id
                 )
             } catch {
+                interruptedTurnIDs.remove(activeTurn.id)
                 statusText = "Stop request failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    func setHandsFreeEnabled(_ enabled: Bool) {
+        guard handsFreeEnabled != enabled else { return }
+
+        if enabled {
+            handsFreeEnabled = true
+            wantsPushToTalk = false
+            isStartingListening = false
+            conversationSession = ConversationSessionReducer()
+            conversationPhase = .dormant
+            deferredNarration = nil
+            queuedStartTurnUtterance = nil
+            interruptWhenTurnStarts = false
+            let currentAgentPhase: AgentPhase
+            if pendingApproval != nil {
+                currentAgentPhase = .awaitingApproval
+            } else if isWorking {
+                currentAgentPhase = .working
+            } else {
+                currentAgentPhase = eventReducer.state.agentPhase
+            }
+            reduceConversation(.agentPhaseChanged(currentAgentPhase))
+            hotKeyStatus = "⌃⌥Space wakes Hands-free (no wake word yet)"
+            activateHandsFree()
+        } else {
+            reduceConversation(.userIntent(.sleep, turnAvailability: turnAvailability))
+            handsFreeEnabled = false
+            deferredNarration = nil
+            queuedStartTurnUtterance = nil
+            interruptWhenTurnStarts = false
+            hotKeyStatus = "⌃⌥Space push-to-talk"
+            statusText = "Hands-free is off. Push-to-talk remains available."
+        }
+    }
+
+    func toggleHandsFreeSession() {
+        guard handsFreeEnabled else {
+            togglePushToTalk()
+            return
+        }
+        if conversationPhase == .dormant {
+            activateHandsFree()
+        } else {
+            reduceConversation(.userIntent(.sleep, turnAvailability: turnAvailability))
+            statusText = "Hands-free is sleeping."
+        }
+    }
+
+    private func activateHandsFree() {
+        guard handsFreeEnabled else { return }
+        reduceConversation(.activate(requiresEchoCooldown: audio.isSpeaking))
+        statusText = "Hands-free is awake. Say a command, Stop, or Go to sleep."
+    }
+
+    private func handleHotKeyPress() {
+        if handsFreeEnabled {
+            activateHandsFree()
+        } else {
+            beginPushToTalk()
+        }
+    }
+
+    private func handleHotKeyRelease() {
+        guard !handsFreeEnabled else { return }
+        endPushToTalk()
     }
 
     func beginPushToTalk() {
@@ -340,10 +547,183 @@ final class AppModel: ObservableObject {
     }
 
     func togglePushToTalk() {
+        if handsFreeEnabled {
+            toggleHandsFreeSession()
+            return
+        }
         if audio.isListening || wantsPushToTalk {
             endPushToTalk()
         } else {
             beginPushToTalk()
+        }
+    }
+
+    private func reduceConversation(
+        _ event: ConversationSessionEvent,
+        narration: VoiceTraceEntry? = nil
+    ) {
+        guard handsFreeEnabled else { return }
+        let effects = conversationSession.reduce(event)
+        conversationPhase = conversationSession.state.phase
+        applyConversationEffects(effects, narration: narration)
+    }
+
+    private func applyConversationEffects(
+        _ effects: [ConversationSessionEffect],
+        narration: VoiceTraceEntry?
+    ) {
+        for effect in effects {
+            switch effect {
+            case .cancelSessionTimer:
+                conversationTimerTask?.cancel()
+                conversationTimerTask = nil
+
+            case .cancelRecognition:
+                conversationListeningTask?.cancel()
+                conversationListeningTask = nil
+                activeListeningEpoch = nil
+                activeListeningPurpose = nil
+                audio.cancelRecognition()
+
+            case .stopSpeech:
+                audio.stopSpeaking()
+
+            case .suspendWakeMonitoring, .resumeWakeMonitoring:
+                // This build has explicit toggle/hotkey activation, not a wake model.
+                break
+
+            case let .beginListening(purpose, epoch):
+                beginHandsFreeListening(purpose: purpose, epoch: epoch)
+
+            case let .scheduleListeningTimeout(purpose, epoch):
+                scheduleListeningTimeout(purpose: purpose, epoch: epoch)
+
+            case let .scheduleEchoCooldown(epoch):
+                scheduleEchoCooldown(epoch: epoch)
+
+            case let .speakNarration(epoch):
+                if let narration {
+                    recordAndSpeak(narration, epoch: epoch)
+                }
+
+            case .dropNarration:
+                break
+
+            case .deferNarration:
+                if let narration {
+                    deferNarration(narration)
+                }
+
+            case let .startTurn(text):
+                send(text: text)
+
+            case let .steerActiveTurn(text):
+                steer(text: text)
+
+            case let .queueUtteranceUntilTurnStarts(text):
+                if queuedStartTurnUtterance == nil {
+                    queuedStartTurnUtterance = text
+                    statusText = "I heard that correction and will apply it when the turn starts."
+                } else {
+                    statusText = "One correction is already queued while the turn starts."
+                }
+
+            case .holdUtteranceUntilApprovalResolves:
+                statusText = "Voice cannot approve requests. Use the visible Approve or Decline buttons; you can still say Stop or Go to sleep."
+
+            case .interruptActiveTurn:
+                interruptActiveTurnOnce()
+
+            case .interruptWhenTurnStarts:
+                interruptWhenTurnStarts = true
+                statusText = "I will stop the task as soon as Codex returns its turn ID."
+            }
+        }
+    }
+
+    private func beginHandsFreeListening(
+        purpose: ListeningPurpose,
+        epoch: UInt64
+    ) {
+        conversationListeningTask?.cancel()
+        activeListeningEpoch = epoch
+        activeListeningPurpose = purpose
+        currentCaptureHasPartial = false
+        currentCaptureIntentHandled = false
+        liveTranscript = ""
+
+        conversationListeningTask = Task { [weak self] in
+            guard let self else { return }
+            let authorization = await self.audio.requestAuthorization()
+            guard !Task.isCancelled,
+                  self.handsFreeEnabled,
+                  self.conversationSession.state.epoch == epoch,
+                  self.conversationSession.state.phase == .listening(purpose)
+            else { return }
+
+            guard authorization.isAuthorized else {
+                self.statusText = "Microphone and Speech Recognition permission are required."
+                return
+            }
+            do {
+                try self.audio.startPushToTalk()
+            } catch {
+                self.statusText = error.localizedDescription
+            }
+        }
+    }
+
+    private func scheduleListeningTimeout(
+        purpose: ListeningPurpose,
+        epoch: UInt64
+    ) {
+        guard purpose != .correction else { return }
+        conversationTimerTask?.cancel()
+        conversationTimerTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 60_000_000_000)
+            } catch {
+                return
+            }
+            guard let self, self.handsFreeEnabled else { return }
+            self.reduceConversation(.listeningTimedOut(epoch: epoch))
+        }
+    }
+
+    private func scheduleEchoCooldown(epoch: UInt64) {
+        conversationTimerTask?.cancel()
+        conversationTimerTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+            } catch {
+                return
+            }
+            guard let self, self.handsFreeEnabled else { return }
+            self.reduceConversation(.cooldownElapsed(epoch: epoch))
+            self.flushDeferredNarrationAfterCapture()
+        }
+    }
+
+    private func didStartTurn(_ turn: TurnHandle) {
+        activeTurn = turn
+        activeTurnID = turn.id
+        interruptedTurnIDs.remove(turn.id)
+
+        if interruptWhenTurnStarts {
+            interruptWhenTurnStarts = false
+            queuedStartTurnUtterance = nil
+            interruptActiveTurnOnce()
+            return
+        }
+
+        if let queuedStartTurnUtterance {
+            self.queuedStartTurnUtterance = nil
+            reduceConversation(
+                .userIntent(
+                    .utterance(queuedStartTurnUtterance),
+                    turnAvailability: .active
+                )
+            )
         }
     }
 
@@ -399,7 +779,9 @@ final class AppModel: ObservableObject {
             statusText = "Starting a workspace-scoped Codex thread…"
             thread = try await client.startThread(cwd: workspacePath)
             connectionPhase = .ready
-            statusText = "Ready. Hold the microphone button or ⌃⌥Space."
+            statusText = handsFreeEnabled
+                ? "Ready. Hands-free can be woken with its button or ⌃⌥Space."
+                : "Ready. Hold the microphone button or ⌃⌥Space."
         } catch {
             let failedClient = client
             client = nil
@@ -450,6 +832,9 @@ final class AppModel: ObservableObject {
         }
 
         let voiceEntries = eventReducer.reduce(event)
+        if handsFreeEnabled {
+            reduceConversation(.agentPhaseChanged(eventReducer.state.agentPhase))
+        }
 
         switch event.method {
         case "turn/started":
@@ -521,12 +906,21 @@ final class AppModel: ObservableObject {
             title: title,
             detail: detail.isEmpty ? request.method : detail
         )
+        if handsFreeEnabled {
+            reduceConversation(.agentPhaseChanged(.awaitingApproval))
+        }
     }
 
     private func handleOutcome(_ outcome: TurnOutcome) {
+        let completedTurnID = activeTurn?.id
         isWorking = false
         activeTurn = nil
         activeTurnID = nil
+        interruptWhenTurnStarts = false
+        queuedStartTurnUtterance = nil
+        if let completedTurnID {
+            interruptedTurnIDs.remove(completedTurnID)
+        }
 
         switch outcome.status {
         case .completed:
@@ -554,6 +948,62 @@ final class AppModel: ObservableObject {
             return
         }
         lastNarrationAt = now
+
+        guard handsFreeEnabled else {
+            recordTrace(entry)
+            audio.speak(entry.spokenText)
+            return
+        }
+
+        let kind = narrationKind(for: entry)
+        if conversationPhase == .listening(.correction),
+           !currentCaptureHasPartial {
+            reduceConversation(.yieldListeningForNarration(kind), narration: entry)
+        } else {
+            reduceConversation(.narrationRequested(kind), narration: entry)
+        }
+    }
+
+    private func narrationKind(
+        for entry: VoiceTraceEntry
+    ) -> ConversationNarrationKind {
+        switch entry.dialoguePhase {
+        case .progress: return .progress
+        case .approval: return .approval
+        case .finalResponse: return .terminal
+        case .silent: return .progress
+        }
+    }
+
+    private func deferNarration(_ entry: VoiceTraceEntry) {
+        if deferredNarration?.dialoguePhase == .finalResponse,
+           entry.dialoguePhase != .finalResponse {
+            return
+        }
+        deferredNarration = entry
+    }
+
+    private func flushDeferredNarrationAfterCapture() {
+        guard let entry = deferredNarration else { return }
+        deferredNarration = nil
+        let kind = narrationKind(for: entry)
+
+        if case .listening = conversationPhase {
+            reduceConversation(.yieldListeningForNarration(kind), narration: entry)
+        } else {
+            reduceConversation(.narrationRequested(kind), narration: entry)
+        }
+    }
+
+    private func recordAndSpeak(_ entry: VoiceTraceEntry, epoch: UInt64) {
+        recordTrace(entry)
+        // Set the new epoch after speak(). Replacing an older utterance emits
+        // its synchronous cancellation callback, which must stay stale.
+        audio.speak(entry.spokenText)
+        conversationSpeechEpoch = epoch
+    }
+
+    private func recordTrace(_ entry: VoiceTraceEntry) {
         traceRows.insert(TraceRow(
             timestamp: entry.occurredAt,
             spokenText: entry.spokenText,
@@ -562,7 +1012,6 @@ final class AppModel: ObservableObject {
             outcome: "\(entry.agentPhase.rawValue) · \(entry.dialoguePhase.rawValue)"
         ), at: 0)
         trimTrace()
-        audio.speak(entry.spokenText)
     }
 
     private func trimTrace() {
@@ -590,6 +1039,9 @@ final class AppModel: ObservableObject {
     }
 
     private func resetConnection() async {
+        if handsFreeEnabled {
+            reduceConversation(.userIntent(.sleep, turnAvailability: turnAvailability))
+        }
         eventTask?.cancel()
         serverRequestTask?.cancel()
         eventTask = nil

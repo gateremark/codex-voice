@@ -9,9 +9,9 @@
 - [x] Native app bundle builds and passes signature/entitlement validation.
 - [x] Event-grounded Voice Trace and spoken final response.
 - [x] Same-turn steering, authoritative Stop, and exact-ID basic approvals.
-- [ ] Manual microphone-permission and spoken-request test on the demo Mac.
+- [x] Manual microphone-permission and spoken-request test on the demo Mac.
 - [ ] Demonstrate one real, reversible coding task in a disposable workspace.
-- [ ] Demonstrate Stop during an active turn.
+- [x] Demonstrate Stop during an active turn.
 - [ ] Decide whether the wake phrase meets the timebox and quality bar.
 
 ## Submission package

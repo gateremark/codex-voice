@@ -153,17 +153,32 @@ struct ContentView: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text(model.isListening ? "Listening" : model.isSpeaking ? "Speaking" : "Voice ready")
+                Text(model.isListening ? "Listening" : model.isSpeaking ? "Speaking" : model.conversationStatusLabel)
                     .font(.title3.weight(.semibold))
                 Text(model.hotKeyStatus)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Text("Tap to listen; Codex sends after a short silence.")
+                Text(model.handsFreeEnabled
+                     ? "Stays available through active work; say “Stop” or “Go to sleep.”"
+                     : "Tap to listen; Codex sends after a short silence.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("Audio stays local; Codex remains the only task authority.")
+                Text(model.handsFreeEnabled
+                     ? "No wake-word model yet: use this button or ⌃⌥Space to wake it."
+                     : "Audio stays local; Codex remains the only task authority.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                Toggle(
+                    "Hands-free",
+                    isOn: Binding(
+                        get: { model.handsFreeEnabled },
+                        set: { model.setHandsFreeEnabled($0) }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .padding(.top, 4)
             }
 
             Spacer()
@@ -184,18 +199,39 @@ struct ContentView: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(model.isListening ? Color.red : Color.cyan)
-                Image(systemName: model.isListening ? "stop.fill" : "mic.fill")
+                    .fill(voiceButtonColor)
+                Image(systemName: voiceButtonIcon)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(.black)
             }
             .frame(width: 58, height: 58)
-            .shadow(color: (model.isListening ? Color.red : Color.cyan).opacity(0.35), radius: 16)
+            .shadow(color: voiceButtonColor.opacity(0.35), radius: 16)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(model.isListening ? "Stop listening" : "Start listening")
-        .help(model.isListening ? "Stop listening" : "Start listening")
+        .accessibilityLabel(voiceButtonLabel)
+        .help(voiceButtonLabel)
+    }
+
+    private var voiceButtonColor: Color {
+        if model.handsFreeEnabled {
+            return model.isHandsFreeAwake ? .indigo : .cyan
+        }
+        return model.isListening ? .red : .cyan
+    }
+
+    private var voiceButtonIcon: String {
+        if model.handsFreeEnabled {
+            return model.isHandsFreeAwake ? "moon.zzz.fill" : "wave.3.right"
+        }
+        return model.isListening ? "stop.fill" : "mic.fill"
+    }
+
+    private var voiceButtonLabel: String {
+        if model.handsFreeEnabled {
+            return model.isHandsFreeAwake ? "Put Hands-free to sleep" : "Wake Hands-free"
+        }
+        return model.isListening ? "Stop listening" : "Start listening"
     }
 
     private var composer: some View {
