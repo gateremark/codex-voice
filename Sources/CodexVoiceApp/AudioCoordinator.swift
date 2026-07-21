@@ -1,0 +1,339 @@
+import AVFoundation
+import Foundation
+import Speech
+
+/// Owns the app's sole microphone engine and all Apple speech resources.
+///
+/// The implementation is deliberately half-duplex: starting push-to-talk
+/// immediately stops TTS, while speaking cancels any active recognition.
+@MainActor
+public final class AudioCoordinator: NSObject, SpeechProviding {
+    public let localeIdentifier: String
+
+    public var contextualStrings: [String]
+    public var speechRate: Float = AVSpeechUtteranceDefaultSpeechRate
+
+    public var onPartialTranscript: ((String) -> Void)?
+    public var onFinalTranscript: ((String) -> Void)?
+    public var onListeningChanged: ((Bool) -> Void)?
+    public var onSpeakingChanged: ((Bool) -> Void)?
+    public var onError: ((SpeechLayerError) -> Void)?
+
+    public private(set) var isListening = false
+    public private(set) var isSpeaking = false
+
+    private let audioEngine: AVAudioEngine
+    private let speechRecognizer: SFSpeechRecognizer?
+    private let speechSynthesizer: AVSpeechSynthesizer
+
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var inputTapInstalled = false
+    private var recognitionRequestEnded = false
+    private var recognitionGeneration: UInt64 = 0
+    private var currentUtteranceID: ObjectIdentifier?
+
+    public init(
+        localeIdentifier: String = "en-US",
+        contextualStrings: [String] = ["Codex", "SwiftUI", "Node.js", "App Server"]
+    ) {
+        self.localeIdentifier = localeIdentifier
+        self.contextualStrings = contextualStrings
+        self.audioEngine = AVAudioEngine()
+        self.speechRecognizer = SFSpeechRecognizer(
+            locale: Locale(identifier: localeIdentifier)
+        )
+        self.speechSynthesizer = AVSpeechSynthesizer()
+        super.init()
+        speechSynthesizer.delegate = self
+    }
+
+    public var authorization: SpeechAuthorization {
+        SpeechAuthorization(
+            microphone: Self.mapMicrophoneAuthorization(
+                AVCaptureDevice.authorizationStatus(for: .audio)
+            ),
+            speechRecognition: Self.mapSpeechAuthorization(
+                SFSpeechRecognizer.authorizationStatus()
+            )
+        )
+    }
+
+    public var strictOnDeviceRecognitionAvailable: Bool {
+        guard let speechRecognizer else { return false }
+        return speechRecognizer.isAvailable && speechRecognizer.supportsOnDeviceRecognition
+    }
+
+    public func requestAuthorization() async -> SpeechAuthorization {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            _ = await withCheckedContinuation { continuation in
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+        }
+
+        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            _ = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status)
+                }
+            }
+        }
+
+        return authorization
+    }
+
+    public func startPushToTalk() throws {
+        // Barge-in is local and immediate; it never waits for recognition.
+        stopSpeaking()
+
+        if isListening {
+            return
+        }
+
+        // Invalidate a task that may still be finalizing from the prior press.
+        cancelRecognition()
+
+        let currentAuthorization = authorization
+        guard currentAuthorization.microphone == .authorized else {
+            throw SpeechLayerError.microphonePermissionDenied
+        }
+        guard currentAuthorization.speechRecognition == .authorized else {
+            throw SpeechLayerError.speechRecognitionPermissionDenied
+        }
+        guard let speechRecognizer, speechRecognizer.isAvailable else {
+            throw SpeechLayerError.recognizerUnavailable(
+                localeIdentifier: localeIdentifier
+            )
+        }
+        guard speechRecognizer.supportsOnDeviceRecognition else {
+            throw SpeechLayerError.onDeviceRecognitionUnavailable(
+                localeIdentifier: localeIdentifier
+            )
+        }
+
+        let inputNode = audioEngine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw SpeechLayerError.audioInputUnavailable
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = true
+        request.taskHint = .dictation
+        request.contextualStrings = contextualStrings
+
+        recognitionRequest = request
+        recognitionRequestEnded = false
+        let sessionGeneration = recognitionGeneration
+
+        recognitionTask = speechRecognizer.recognitionTask(with: request) {
+            [weak self] result, error in
+            // Move only value data across to the main actor. Speech framework
+            // result and error objects are not Sendable.
+            let transcript = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            let errorDescription = error?.localizedDescription
+
+            Task { @MainActor [weak self] in
+                self?.handleRecognitionUpdate(
+                    transcript: transcript,
+                    isFinal: isFinal,
+                    errorDescription: errorDescription,
+                    generation: sessionGeneration
+                )
+            }
+        }
+
+        inputNode.installTap(
+            onBus: 0,
+            bufferSize: 1_024,
+            format: inputFormat
+        ) { buffer, _ in
+            // Apple's request is designed to receive buffers from this tap.
+            // Keep this real-time callback free of conversion and allocation.
+            request.append(buffer)
+        }
+        inputTapInstalled = true
+
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+        } catch {
+            cancelRecognition()
+            throw SpeechLayerError.audioEngineStartFailed(
+                description: error.localizedDescription
+            )
+        }
+
+        setListening(true)
+    }
+
+    public func stopPushToTalk() {
+        guard recognitionRequest != nil else { return }
+        stopCaptureAndEndAudio()
+    }
+
+    public func cancelRecognition() {
+        recognitionGeneration &+= 1
+        invalidateRecognitionSession(cancelTask: true)
+    }
+
+    public func speak(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+
+        cancelRecognition()
+        stopSpeaking()
+
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
+        utterance.rate = speechRate
+        currentUtteranceID = ObjectIdentifier(utterance)
+        setSpeaking(true)
+        speechSynthesizer.speak(utterance)
+    }
+
+    public func stopSpeaking() {
+        currentUtteranceID = nil
+        if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
+            _ = speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+        setSpeaking(false)
+    }
+
+    private func handleRecognitionUpdate(
+        transcript: String?,
+        isFinal: Bool,
+        errorDescription: String?,
+        generation: UInt64
+    ) {
+        guard generation == recognitionGeneration else { return }
+
+        let transcript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isFinal {
+            // Tear down before invoking app code so a callback may safely start
+            // the next session without this completion invalidating it.
+            recognitionGeneration &+= 1
+            invalidateRecognitionSession(cancelTask: false)
+            if let transcript, !transcript.isEmpty {
+                onFinalTranscript?(transcript)
+            } else {
+                onError?(.noSpeechDetected)
+            }
+            return
+        }
+
+        if let errorDescription {
+            recognitionGeneration &+= 1
+            invalidateRecognitionSession(cancelTask: false)
+            onError?(.recognitionFailed(description: errorDescription))
+            return
+        }
+
+        if let transcript, !transcript.isEmpty {
+            onPartialTranscript?(transcript)
+        }
+    }
+
+    private func stopCaptureAndEndAudio() {
+        if inputTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            inputTapInstalled = false
+        }
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        if !recognitionRequestEnded {
+            recognitionRequest?.endAudio()
+            recognitionRequestEnded = true
+        }
+        setListening(false)
+    }
+
+    private func invalidateRecognitionSession(cancelTask: Bool) {
+        stopCaptureAndEndAudio()
+        if cancelTask {
+            recognitionTask?.cancel()
+        }
+        recognitionTask = nil
+        recognitionRequest = nil
+        recognitionRequestEnded = false
+    }
+
+    private func setListening(_ listening: Bool) {
+        guard isListening != listening else { return }
+        isListening = listening
+        onListeningChanged?(listening)
+    }
+
+    private func setSpeaking(_ speaking: Bool) {
+        guard isSpeaking != speaking else { return }
+        isSpeaking = speaking
+        onSpeakingChanged?(speaking)
+    }
+
+    private func finishSpeaking(utteranceID: ObjectIdentifier) {
+        guard currentUtteranceID == utteranceID else { return }
+        currentUtteranceID = nil
+        setSpeaking(false)
+    }
+
+    private static func mapMicrophoneAuthorization(
+        _ status: AVAuthorizationStatus
+    ) -> SpeechAccessStatus {
+        switch status {
+        case .notDetermined:
+            return .notDetermined
+        case .authorized:
+            return .authorized
+        case .denied:
+            return .denied
+        case .restricted:
+            return .restricted
+        @unknown default:
+            return .restricted
+        }
+    }
+
+    private static func mapSpeechAuthorization(
+        _ status: SFSpeechRecognizerAuthorizationStatus
+    ) -> SpeechAccessStatus {
+        switch status {
+        case .notDetermined:
+            return .notDetermined
+        case .authorized:
+            return .authorized
+        case .denied:
+            return .denied
+        case .restricted:
+            return .restricted
+        @unknown default:
+            return .restricted
+        }
+    }
+}
+
+extension AudioCoordinator: AVSpeechSynthesizerDelegate {
+    public nonisolated func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didFinish utterance: AVSpeechUtterance
+    ) {
+        let utteranceID = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            self?.finishSpeaking(utteranceID: utteranceID)
+        }
+    }
+
+    public nonisolated func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didCancel utterance: AVSpeechUtterance
+    ) {
+        let utteranceID = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            self?.finishSpeaking(utteranceID: utteranceID)
+        }
+    }
+}

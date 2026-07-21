@@ -1,0 +1,161 @@
+# Codex Voice
+
+Codex Voice is a native macOS companion for Codex: push-to-talk input, spoken
+event-grounded progress, spoken results, explicit approvals, interruption, and
+the same Codex apps/plugins already connected on the Mac.
+
+It is a separate App Server client. It does **not** patch the shipped Codex or
+ChatGPT app, automate its UI, create a second agent, or call Google APIs
+directly.
+
+## Current working baseline
+
+- Native SwiftUI/AppKit macOS application.
+- One `AVAudioEngine` owner with strict on-device Apple speech recognition.
+- Local `AVSpeechSynthesizer` output and half-duplex barge-in.
+- Global hold-to-talk shortcut: Control-Option-Space.
+- Codex App Server over JSONL/stdio with the required initialization handshake.
+- Existing Codex authentication through the installed runtime.
+- Threads, turns, same-turn steering, interruption, `app/list`, and exact-ID
+  approval responses.
+- Workspace-scoped coding turns and read-only connected-app turns.
+- Deterministic narration derived from authoritative App Server events.
+- Visible Voice Trace linking every spoken sentence to its source event.
+- A live Google Calendar connector proof with a redacted protocol trace.
+
+The first hard gates have passed on the development Mac:
+
+```text
+Codex runtime -> initialize -> account/read -> thread/start -> turn/start
+             -> item lifecycle -> turn/completed -> spoken final
+
+app/list -> Google Calendar mention -> mcpToolCall completed
+         -> turn/completed
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Mic["Microphone"] --> Audio["AudioCoordinator\nAVAudioEngine"]
+    Audio --> STT["Apple on-device STT"]
+    STT --> Coordinator["Conversation coordinator"]
+    Coordinator --> Server["Codex App Server\nJSONL over stdio"]
+    Server --> Agent["Codex + apps/plugins/MCP"]
+    Server --> Reducer["EventReducer"]
+    Reducer --> Policy["NarrationPolicy"]
+    Policy --> TTS["AVSpeechSynthesizer"]
+    Policy --> Trace["Voice Trace UI"]
+```
+
+Codex is the only task and tool authority. Speech components only convert
+audio to text or approved narration text to audio.
+
+## Requirements
+
+- macOS 14 or newer.
+- Xcode/Swift toolchain capable of Swift tools version 6.0.
+- An installed, authenticated Codex runtime. The current schema pin is
+  `codex-cli 0.145.0-alpha.27` at
+  `/Applications/ChatGPT.app/Contents/Resources/codex`.
+- Microphone and Speech Recognition permission for voice input.
+
+No OpenAI API key, Google OAuth implementation, Azure resource, Node runtime,
+database, or backend is required for the local MVP.
+
+## Build and run
+
+```bash
+swift test
+./Scripts/build-app.sh debug
+open ./build/CodexVoice.app
+```
+
+The app validates the installed Codex version against the generated schemas.
+To test a different executable without relying on shell `PATH`:
+
+```bash
+CODEXVOICE_CODEX_PATH=/absolute/path/to/codex \
+  ./build/CodexVoice.app/Contents/MacOS/CodexVoice
+```
+
+`CODEXVOICE_WORKSPACE=/absolute/project/path` can set the initial workspace.
+The app remembers folders selected in its workspace picker.
+
+## Text-only and connector probes
+
+The CLI probe is useful before granting microphone permission:
+
+```bash
+swift run codexvoice-probe --list-apps
+```
+
+A privacy-safe Calendar execution proof can be run with:
+
+```bash
+swift run codexvoice-probe \
+  --app "Google Calendar" \
+  --prompt "Use Google Calendar to query an empty test interval. Do not reveal event details." \
+  --trace Docs/Preflight/calendar-connector.private.jsonl
+```
+
+Private traces are ignored. The checked-in evidence was separately redacted to
+remove arguments, results, command content, reasoning content, signed URLs,
+account identity, and the home-directory username.
+
+## Safety model
+
+- Coding turns use `on-request` approvals and `workspaceWrite` limited to the
+  selected root. Network access is off by default.
+- Calendar reads use a read-only sandbox and an explicit `app://<id>` mention
+  returned by `app/list`.
+- Approval buttons answer the exact JSON-RPC request ID; there is no global
+  “approval granted” flag.
+- “Stop” silences TTS locally, sends `turn/interrupt`, and only announces that
+  the task stopped after `turn/completed` reports `interrupted`.
+- Reasoning text, raw terminal output, diffs, secrets, and connector results
+  are never sent directly to TTS.
+
+## Azure: optional, not on the critical path
+
+Azure AI Foundry is not required because Codex already owns reasoning, tools,
+plugins, approvals, and the final answer. If Apple speech quality or locale
+coverage is insufficient, the clean upgrade is **classic Azure AI Speech** as
+an opt-in STT/TTS provider behind the existing audio interfaces.
+
+A developer experiment needs one Azure Speech resource, its region/endpoint,
+and a key stored outside source. A distributed build needs an authenticated
+Azure Function or Container App token broker, managed identity, Key Vault,
+rate limiting, and content-free telemetry. A reusable Azure key must never be
+embedded in the Mac app.
+
+Azure Voice Live or Azure OpenAI Realtime are not the initial architecture:
+both introduce another generative voice-agent loop and would compete with
+Codex for conversation and tool authority.
+
+## Documentation
+
+- [Complete stack and phased delivery](Docs/TECH_STACK.md)
+- [Pinned runtime preflight](Docs/Preflight/runtime.md)
+- [Redacted Calendar connector proof](Docs/Preflight/calendar-connector.jsonl)
+- [Generated protocol schemas](ProtocolSchemas/codex-0.145.0-alpha.27/)
+
+## Near-term roadmap
+
+1. Manually exercise microphone permission, real push-to-talk, device changes,
+   sleep/wake, and interruption on the target Mac.
+2. Add a local wake provider only after the push-to-talk loop is stable; retain
+   the global shortcut permanently.
+3. Add concise earcons/working audio with capture/TTS exclusion tests.
+4. Expand recorded approval fixtures and App Server transport tests.
+5. Add Developer ID signing/notarization for distribution.
+6. Benchmark optional Azure Speech only if local quality requires it.
+
+## Build Week collaboration
+
+Codex was used to review the competition and current protocol documentation,
+inspect the installed runtime/schema, build the native client and UI, create
+tests, run live App Server and Calendar proofs, and perform launch-level UI
+verification. Before submission, the repository must also include the final
+`/feedback` Session ID and the public demo video/test instructions required by
+the competition rules.
