@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct ContentView: View {
@@ -69,17 +70,23 @@ struct ContentView: View {
             Button {
                 model.chooseWorkspace()
             } label: {
-                Label(URL(fileURLWithPath: model.workspacePath).lastPathComponent, systemImage: "folder")
+                Label(model.workspaceDisplayName, systemImage: "folder")
                     .lineLimit(1)
             }
             .buttonStyle(.bordered)
+            .disabled(model.isWorking || model.isConversationTransitioning)
+            .help("Sandbox root: \(model.workspacePath)")
 
             Button(model.connectionPhase == .ready ? "Reconnect" : "Connect") {
                 model.connect()
             }
             .buttonStyle(.borderedProminent)
             .tint(.cyan)
-            .disabled(model.connectionPhase == .connecting || model.isWorking)
+            .disabled(
+                model.connectionPhase == .connecting
+                    || model.isWorking
+                    || model.isConversationTransitioning
+            )
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
@@ -112,32 +119,29 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     voiceStateCard
+                    workspaceContextCard
 
-                    if !model.liveTranscript.isEmpty {
+                    ForEach(model.conversationMessages) { message in
                         messageCard(
-                            title: "You",
+                            title: message.role == .user ? "You" : "Codex",
+                            text: message.text,
+                            tint: message.role == .user ? .cyan : .purple,
+                            icon: message.role == .user ? "person.wave.2" : "terminal"
+                        )
+                    }
+
+                    if !model.liveTranscript.isEmpty,
+                       model.conversationMessages.last?.text != model.liveTranscript {
+                        messageCard(
+                            title: "You · live transcript",
                             text: model.liveTranscript,
                             tint: .cyan,
-                            icon: "person.wave.2"
+                            icon: "waveform"
                         )
                     }
 
-                    if !model.finalResponse.isEmpty {
-                        messageCard(
-                            title: "Codex",
-                            text: model.finalResponse,
-                            tint: .purple,
-                            icon: "terminal"
-                        )
-                    }
-
-                    if model.isWorking {
-                        HStack(spacing: 10) {
-                            ProgressView().controlSize(.small)
-                            Text("Codex is working in the selected workspace")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
+                    if let activity = model.workActivity {
+                        activityCard(activity)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -147,6 +151,181 @@ struct ContentView: View {
             composer
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private var workspaceContextCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "lock.shield.fill")
+                    .foregroundStyle(.cyan)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Sandbox root · \(model.workspaceDisplayName)")
+                        .font(.callout.weight(.semibold))
+                    Text(model.workspacePath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Text("All coding turns start here; writes are confined to this folder.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Reveal") { model.revealWorkspaceInFinder() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
+            if model.effectiveWorkingPath != model.workspacePath {
+                Divider().overlay(Color.white.opacity(0.06))
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "folder.badge.gearshape")
+                        .foregroundStyle(.indigo)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Working in · \(model.effectiveWorkingDisplayName)")
+                            .font(.callout.weight(.semibold))
+                        Text(model.effectiveWorkingPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Text("Detected from an App Server activity event; it is still inside the sandbox root.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Reveal") { model.revealEffectiveWorkingDirectoryInFinder() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    Button("Work here") { model.adoptEffectiveWorkingDirectoryAsWorkspace() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(!model.canAdoptEffectiveWorkingDirectory)
+                        .help("Make this folder the selected sandbox root and use its own conversation")
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.06))
+            HStack(spacing: 10) {
+                Label(model.conversationContinuity.label, systemImage: "bubble.left.and.bubble.right.fill")
+                    .font(.caption.weight(.medium))
+                Text("…\(model.shortThreadID)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                if model.turnsThisLaunch > 0 {
+                    Text("· \(model.turnsThisLaunch) turn\(model.turnsThisLaunch == 1 ? "" : "s") this launch")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("Prompts share this context")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Button("New conversation") { model.startNewConversation() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(
+                        model.isWorking
+                            || model.connectionPhase == .connecting
+                            || model.isConversationTransitioning
+                    )
+            }
+        }
+        .padding(15)
+        .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 15))
+        .overlay {
+            RoundedRectangle(cornerRadius: 15)
+                .stroke(Color.white.opacity(0.07))
+        }
+    }
+
+    private func activityCard(_ activity: AppModel.WorkActivity) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                if model.isWorking {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: activityIcon(activity.tone))
+                        .foregroundStyle(activityColor(activity.tone))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(activity.title)
+                        .font(.callout.weight(.semibold))
+                    Text(activity.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if model.isWorking, let startedAt = model.turnStartedAt {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(elapsedLabel(from: startedAt, to: context.date))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack(spacing: 7) {
+                Image(systemName: "folder")
+                Text(activity.workingDirectory)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                if model.activeTurnID != nil {
+                    Spacer()
+                    Text("turn …\(model.shortTurnID)")
+                        .font(.caption2.monospaced())
+                }
+            }
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+
+            if !model.workMilestones.isEmpty {
+                Divider().overlay(Color.white.opacity(0.06))
+                ForEach(model.workMilestones.prefix(3)) { milestone in
+                    HStack(spacing: 7) {
+                        Image(systemName: activityIcon(milestone.tone))
+                            .foregroundStyle(activityColor(milestone.tone))
+                        Text(milestone.title)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(milestone.occurredAt, style: .time)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(15)
+        .background(activityColor(activity.tone).opacity(0.07), in: RoundedRectangle(cornerRadius: 15))
+        .overlay {
+            RoundedRectangle(cornerRadius: 15)
+                .stroke(activityColor(activity.tone).opacity(0.16))
+        }
+    }
+
+    private func activityColor(_ tone: AppModel.ActivityTone) -> Color {
+        switch tone {
+        case .neutral: return .cyan
+        case .success: return .green
+        case .warning: return .yellow
+        case .failure: return .red
+        }
+    }
+
+    private func activityIcon(_ tone: AppModel.ActivityTone) -> String {
+        switch tone {
+        case .neutral: return "circle.dotted"
+        case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.circle.fill"
+        case .failure: return "xmark.circle.fill"
+        }
+    }
+
+    private func elapsedLabel(from start: Date, to now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(start)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 
     private var voiceStateCard: some View {
@@ -277,7 +456,10 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.cyan)
-                .disabled(model.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(
+                    model.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || model.isConversationTransitioning
+                )
             }
             .padding(14)
             .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
@@ -289,6 +471,7 @@ struct ContentView: View {
                     Label("Today’s meetings", systemImage: "calendar")
                 }
                 .buttonStyle(.bordered)
+                .disabled(model.isConversationTransitioning)
 
                 if model.activeTurnID != nil {
                     TextField("Correct the active task…", text: $model.correction)

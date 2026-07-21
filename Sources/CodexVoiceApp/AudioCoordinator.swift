@@ -31,6 +31,10 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     private let speechSynthesizer: AVSpeechSynthesizer
     private let streamingPlayer: AVAudioPlayerNode
     private let streamingFormat: AVAudioFormat
+    private let workingAmbiencePlayer: AVAudioPlayerNode
+    private let workingAmbienceMixer: AVAudioMixerNode
+    private let workingAmbienceFormat: AVAudioFormat
+    private var workingAmbienceBuffer: AVAudioPCMBuffer?
 
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -56,6 +60,11 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     private var voiceProcessingState: VoiceProcessingState = .disabled
     private var isHandlingEngineConfigurationChange = false
     private var configurationRecoveryTask: Task<Void, Never>?
+    private var workingAudioPolicy = WorkingAudioPolicy()
+    private var workingAmbienceDelayedStartTask: Task<Void, Never>?
+    private var workingAmbienceFadeTask: Task<Void, Never>?
+    private var workingAmbienceFadeGeneration: UInt64 = 0
+    private var workingAmbienceLoopScheduled = false
 
     private let silenceEndpointNanoseconds: UInt64 = 1_600_000_000
     private let finalizationFallbackNanoseconds: UInt64 = 1_200_000_000
@@ -78,6 +87,13 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             channels: 1,
             interleaved: false
         )!
+        self.workingAmbiencePlayer = AVAudioPlayerNode()
+        self.workingAmbienceMixer = AVAudioMixerNode()
+        self.workingAmbienceFormat = AVAudioFormat(
+            standardFormatWithSampleRate: 48_000,
+            channels: 2
+        )!
+        self.workingAmbienceBuffer = nil
         super.init()
         speechSynthesizer.delegate = self
         audioEngine.attach(streamingPlayer)
@@ -85,6 +101,22 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             streamingPlayer,
             to: audioEngine.mainMixerNode,
             format: streamingFormat
+        )
+        audioEngine.attach(workingAmbiencePlayer)
+        audioEngine.attach(workingAmbienceMixer)
+        audioEngine.connect(
+            workingAmbiencePlayer,
+            to: workingAmbienceMixer,
+            format: workingAmbienceFormat
+        )
+        audioEngine.connect(
+            workingAmbienceMixer,
+            to: audioEngine.mainMixerNode,
+            format: workingAmbienceFormat
+        )
+        workingAmbienceMixer.outputVolume = 0
+        workingAmbienceBuffer = Self.makeWorkingAmbienceBuffer(
+            format: workingAmbienceFormat
         )
         NotificationCenter.default.addObserver(
             self,
@@ -271,8 +303,56 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         }
     }
 
+    /// Configures the optional, nonverbal focus bed. The gain is clamped by
+    /// `WorkingAudioPolicy`; ambience is disabled until explicitly enabled.
+    public func configureWorkingAmbience(enabled: Bool, gain: Double) {
+        applyWorkingAudioEvent(.configure(
+            enabled: enabled,
+            requestedGain: gain
+        ))
+    }
+
+    /// Starts ambience timing only after App Server has authoritatively
+    /// published `turn/started` for this identifier.
+    public func workingTurnStarted(id: String) {
+        applyWorkingAudioEvent(.turnStarted(id: id))
+    }
+
+    /// Stops and unschedules ambience for every authoritative terminal state.
+    public func workingTurnCompleted(id: String) {
+        applyWorkingAudioEvent(.turnCompleted(id: id))
+    }
+
+    public func workingApprovalChanged(_ awaitingApproval: Bool) {
+        applyWorkingAudioEvent(.approvalChanged(awaitingApproval))
+    }
+
+    /// Local Stop is synchronous for optional output and does not claim that
+    /// Codex itself stopped before its terminal event arrives.
+    public func workingLocalStop() {
+        applyWorkingAudioEvent(.localStop)
+    }
+
+    public func workingDisconnected() {
+        applyWorkingAudioEvent(.disconnected)
+    }
+
     private func prepareVoiceProcessingIfRequested() {
         guard passiveBargeInRequested else { return }
+
+        // Voice processing may only be enabled while the engine is stopped.
+        // If the optional loop is the sole engine owner, invalidate and
+        // unschedule it first, then give it a fresh delayed generation after
+        // setup. This preserves natural interruption instead of allowing an
+        // ambience-only engine run to make voice processing unavailable.
+        let suspendedWorkingAmbience = audioEngine.isRunning
+            && workingAmbienceLoopScheduled
+            && !isListening
+            && !isSpeaking
+        if suspendedWorkingAmbience {
+            applyWorkingAudioEvent(.routeInvalidated)
+        }
+
         guard !audioEngine.isRunning else {
             updateVoiceProcessingState(.unavailable(
                 "Voice processing can only be enabled while the audio engine is stopped."
@@ -298,11 +378,16 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         } catch {
             updateVoiceProcessingState(.unavailable(error.localizedDescription))
         }
+
+        if suspendedWorkingAmbience {
+            finishWorkingAudioRouteRecovery()
+        }
     }
 
     private func updateVoiceProcessingState(_ state: VoiceProcessingState) {
         guard voiceProcessingState != state else { return }
         voiceProcessingState = state
+        applyWorkingAudioEvent(.voiceProcessingChanged(isReady: state == .ready))
         onVoiceProcessingStateChanged?(state)
     }
 
@@ -508,7 +593,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             // reference. Fall back to the proven half-duplex path.
             cancelRecognition()
             streamingPlayer.stop()
-            if audioEngine.isRunning {
+            if audioEngine.isRunning && !workingAmbienceLoopScheduled {
                 audioEngine.stop()
             }
             resetStreamingState()
@@ -584,6 +669,10 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     }
 
     private func scheduleAudioEngineConfigurationRecovery() {
+        // Player buffers are not trusted across a hardware graph change.
+        // The policy invalidates the delayed-start generation and physically
+        // unschedules the loop before the existing speech recovery runs.
+        applyWorkingAudioEvent(.routeInvalidated)
         configurationRecoveryTask?.cancel()
         configurationRecoveryTask = Task { @MainActor [weak self] in
             do {
@@ -606,9 +695,13 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             if passiveBargeInRequested {
                 updateVoiceProcessingState(.preparing)
             }
+            finishWorkingAudioRouteRecovery()
             return
         }
-        guard !audioEngine.isRunning else { return }
+        guard !audioEngine.isRunning else {
+            finishWorkingAudioRouteRecovery()
+            return
+        }
 
         isHandlingEngineConfigurationChange = true
 
@@ -623,7 +716,15 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         }
 
         isHandlingEngineConfigurationChange = false
+        finishWorkingAudioRouteRecovery()
         onError?(.audioConfigurationChanged)
+    }
+
+    private func finishWorkingAudioRouteRecovery() {
+        applyWorkingAudioEvent(.routeRecovered)
+        applyWorkingAudioEvent(.voiceProcessingChanged(
+            isReady: voiceProcessingState == .ready
+        ))
     }
 
     private func handleRecognitionUpdate(
@@ -637,6 +738,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         let transcript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let transcript, !transcript.isEmpty {
             latestTranscript = transcript
+            applyWorkingAudioEvent(.humanSpeechChanged(true))
         }
 
         if isFinal {
@@ -687,7 +789,11 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     }
 
     private func stopEngineIfIdle() {
-        guard audioEngine.isRunning, !isListening, !isSpeaking else { return }
+        guard audioEngine.isRunning,
+              !isListening,
+              !isSpeaking,
+              !workingAmbienceLoopScheduled
+        else { return }
         audioEngine.stop()
     }
 
@@ -704,6 +810,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         recognitionRequest = nil
         recognitionRequestEnded = false
         latestTranscript = ""
+        applyWorkingAudioEvent(.humanSpeechChanged(false))
     }
 
     private func scheduleSilenceEndpoint(generation: UInt64) {
@@ -756,12 +863,14 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     private func setListening(_ listening: Bool) {
         guard isListening != listening else { return }
         isListening = listening
+        applyWorkingAudioEvent(.listeningChanged(listening))
         onListeningChanged?(listening)
     }
 
     private func setSpeaking(_ speaking: Bool) {
         guard isSpeaking != speaking else { return }
         isSpeaking = speaking
+        applyWorkingAudioEvent(.speakingChanged(speaking))
         onSpeakingChanged?(speaking)
     }
 
@@ -769,6 +878,228 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         guard currentUtteranceID == utteranceID else { return }
         currentUtteranceID = nil
         setSpeaking(false)
+    }
+
+    private func applyWorkingAudioEvent(_ event: WorkingAudioPolicyEvent) {
+        switch event {
+        case let .configure(enabled, _):
+            if !enabled {
+                workingAmbienceDelayedStartTask?.cancel()
+                workingAmbienceDelayedStartTask = nil
+            }
+
+        case let .turnCompleted(id):
+            if workingAudioPolicy.state.activeTurnID == id {
+                workingAmbienceDelayedStartTask?.cancel()
+                workingAmbienceDelayedStartTask = nil
+            }
+
+        case .localStop, .disconnected, .routeInvalidated:
+            workingAmbienceDelayedStartTask?.cancel()
+            workingAmbienceDelayedStartTask = nil
+
+        default:
+            break
+        }
+
+        for effect in workingAudioPolicy.reduce(event) {
+            performWorkingAudioEffect(effect)
+        }
+    }
+
+    private func performWorkingAudioEffect(_ effect: WorkingAudioPolicyEffect) {
+        switch effect {
+        case let .scheduleDelayedStart(turnID, generation, delayMilliseconds):
+            scheduleWorkingAmbienceStart(
+                turnID: turnID,
+                generation: generation,
+                delayMilliseconds: delayMilliseconds
+            )
+
+        case let .startLoop(gain, fadeMilliseconds):
+            startWorkingAmbienceLoop(
+                gain: gain,
+                fadeMilliseconds: fadeMilliseconds
+            )
+
+        case let .fadeTo(gain, durationMilliseconds):
+            fadeWorkingAmbience(
+                to: gain,
+                durationMilliseconds: durationMilliseconds
+            )
+
+        case .stopAndUnschedule:
+            stopAndUnscheduleWorkingAmbience()
+        }
+    }
+
+    private func scheduleWorkingAmbienceStart(
+        turnID: String,
+        generation: UInt64,
+        delayMilliseconds: UInt64
+    ) {
+        workingAmbienceDelayedStartTask?.cancel()
+        workingAmbienceDelayedStartTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(
+                    nanoseconds: delayMilliseconds * 1_000_000
+                )
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.applyWorkingAudioEvent(.delayedStartElapsed(
+                turnID: turnID,
+                generation: generation
+            ))
+        }
+    }
+
+    private func startWorkingAmbienceLoop(
+        gain: Double,
+        fadeMilliseconds: UInt64
+    ) {
+        guard let workingAmbienceBuffer else {
+            applyWorkingAudioEvent(.routeInvalidated)
+            return
+        }
+
+        if !workingAmbienceLoopScheduled {
+            workingAmbienceMixer.outputVolume = 0
+            workingAmbiencePlayer.scheduleBuffer(
+                workingAmbienceBuffer,
+                at: nil,
+                options: .loops
+            )
+            workingAmbienceLoopScheduled = true
+        }
+
+        if !audioEngine.isRunning {
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                applyWorkingAudioEvent(.routeInvalidated)
+                return
+            }
+        }
+
+        if !workingAmbiencePlayer.isPlaying {
+            workingAmbiencePlayer.play()
+        }
+        fadeWorkingAmbience(
+            to: gain,
+            durationMilliseconds: fadeMilliseconds
+        )
+    }
+
+    private func fadeWorkingAmbience(
+        to requestedGain: Double,
+        durationMilliseconds: UInt64
+    ) {
+        guard workingAmbienceLoopScheduled else { return }
+
+        let target = Float(WorkingAudioPolicy.clampedGain(requestedGain))
+        let start = workingAmbienceMixer.outputVolume
+        workingAmbienceFadeGeneration &+= 1
+        let generation = workingAmbienceFadeGeneration
+        workingAmbienceFadeTask?.cancel()
+
+        guard durationMilliseconds > 0, start != target else {
+            workingAmbienceMixer.outputVolume = target
+            workingAmbienceFadeTask = nil
+            return
+        }
+
+        let stepCount = max(1, Int(durationMilliseconds / 16))
+        let stepNanoseconds = max(
+            1,
+            durationMilliseconds * 1_000_000 / UInt64(stepCount)
+        )
+        workingAmbienceFadeTask = Task { @MainActor [weak self] in
+            for step in 1...stepCount {
+                do {
+                    try await Task.sleep(nanoseconds: stepNanoseconds)
+                } catch {
+                    return
+                }
+                guard let self,
+                      self.workingAmbienceFadeGeneration == generation,
+                      self.workingAmbienceLoopScheduled
+                else { return }
+
+                let linearProgress = Float(step) / Float(stepCount)
+                let easedProgress = linearProgress * linearProgress
+                    * (3 - 2 * linearProgress)
+                self.workingAmbienceMixer.outputVolume = start
+                    + ((target - start) * easedProgress)
+            }
+        }
+    }
+
+    private func stopAndUnscheduleWorkingAmbience() {
+        workingAmbienceDelayedStartTask?.cancel()
+        workingAmbienceDelayedStartTask = nil
+        workingAmbienceFadeTask?.cancel()
+        workingAmbienceFadeTask = nil
+        workingAmbienceFadeGeneration &+= 1
+        workingAmbienceMixer.outputVolume = 0
+        workingAmbiencePlayer.stop()
+        workingAmbienceLoopScheduled = false
+        stopEngineIfIdle()
+    }
+
+    /// Produces a quiet, deterministic pad and air texture. Every oscillator
+    /// completes an integer number of cycles in the buffer, so `.loops` has no
+    /// discontinuity. The sound is generated locally and contains no asset or
+    /// licensed recording.
+    private static func makeWorkingAmbienceBuffer(
+        format: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        let durationSeconds = 12
+        let frameCount = AVAudioFrameCount(
+            Int(format.sampleRate) * durationSeconds
+        )
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: format,
+            frameCapacity: frameCount
+        ), let channels = buffer.floatChannelData else {
+            return nil
+        }
+
+        buffer.frameLength = frameCount
+        let count = Int(frameCount)
+        let fullTurn = Double.pi * 2
+        let airCycles = [5_040, 6_108, 7_572, 8_976, 10_488, 11_772]
+        let airPhases = [0.17, 1.31, 2.43, 3.19, 4.37, 5.11]
+
+        for frame in 0..<count {
+            let position = Double(frame) / Double(count)
+            let angle = fullTurn * position
+            let breath = 0.78
+                + (0.14 * sin(angle))
+                + (0.05 * sin((angle * 2) + 0.8))
+            let pad = (0.13 * sin(angle * 660))
+                + (0.075 * sin((angle * 990) + 0.31))
+                + (0.045 * sin((angle * 1_320) + 1.07))
+                + (0.022 * sin((angle * 1_980) + 2.21))
+
+            var leftAir = 0.0
+            var rightAir = 0.0
+            for index in airCycles.indices {
+                let amplitude = 0.0035 / Double(index + 1).squareRoot()
+                let cycle = Double(airCycles[index])
+                let phase = airPhases[index]
+                leftAir += amplitude * sin((angle * cycle) + phase)
+                rightAir += amplitude * sin((angle * cycle) - phase)
+            }
+
+            let stereoDrift = 0.012 * sin((angle * 220) + (0.08 * sin(angle)))
+            channels[0][frame] = Float((pad * breath) + leftAir + stereoDrift)
+            channels[1][frame] = Float((pad * breath) + rightAir - stereoDrift)
+        }
+
+        return buffer
     }
 
     private static func mapMicrophoneAuthorization(

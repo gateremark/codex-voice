@@ -81,6 +81,54 @@ final class AppModel: ObservableObject {
         }
     }
 
+    enum ConversationContinuity: Equatable {
+        case unavailable
+        case new
+        case resumed
+
+        var label: String {
+            switch self {
+            case .unavailable: return "Not connected"
+            case .new: return "New conversation"
+            case .resumed: return "Resumed conversation"
+            }
+        }
+    }
+
+    enum ActivityTone: Equatable {
+        case neutral
+        case success
+        case warning
+        case failure
+    }
+
+    struct WorkActivity: Equatable {
+        let title: String
+        let detail: String
+        let workingDirectory: String
+        let tone: ActivityTone
+        let occurredAt: Date
+    }
+
+    struct WorkMilestone: Identifiable, Equatable {
+        let id = UUID()
+        let title: String
+        let tone: ActivityTone
+        let occurredAt: Date
+    }
+
+    struct ConversationMessage: Identifiable, Equatable {
+        enum Role: Equatable {
+            case user
+            case codex
+        }
+
+        let id = UUID()
+        let role: Role
+        let text: String
+        let occurredAt: Date
+    }
+
     @Published var connectionPhase: ConnectionPhase = .disconnected
     @Published var runtimeVersion = ""
     @Published var workspacePath: String
@@ -107,6 +155,19 @@ final class AppModel: ObservableObject {
     @Published private(set) var isTestingVoice = false
     @Published private(set) var passiveBargeInEnabled = false
     @Published private(set) var voiceProcessingState: VoiceProcessingState = .disabled
+    @Published private(set) var workingAmbienceEnabled = false
+    @Published private(set) var workingAmbienceGain = WorkingAudioPolicy.defaultGain
+    @Published private(set) var currentThreadID: String?
+    @Published private(set) var currentSessionID: String?
+    @Published private(set) var conversationContinuity: ConversationContinuity = .unavailable
+    @Published private(set) var isConversationTransitioning = false
+    @Published private(set) var turnsThisLaunch = 0
+    @Published private(set) var turnStartedAt: Date?
+    @Published private(set) var effectiveWorkingPath: String
+    @Published private(set) var workActivity: WorkActivity?
+    @Published private(set) var workMilestones: [WorkMilestone] = []
+    @Published private(set) var conversationMessages: [ConversationMessage] = []
+    @Published private(set) var lastCommandFailure: String?
 
     let audio = AudioCoordinator()
 
@@ -140,6 +201,9 @@ final class AppModel: ObservableObject {
     private static let speechOutputProviderDefaultsKey = "speechOutputProvider"
     private static let openAIVoiceDefaultsKey = "openAIVoice"
     private static let passiveBargeInDefaultsKey = "passiveBargeInEnabled"
+    private static let workingAmbienceEnabledDefaultsKey = "workingAmbienceEnabled"
+    private static let workingAmbienceGainDefaultsKey = "workingAmbienceGain"
+    private static let workspaceThreadRegistryDefaultsKey = "workspaceThreadRegistry.v1"
 
     var conversationStatusLabel: String {
         guard handsFreeEnabled else { return "Push-to-talk" }
@@ -191,8 +255,36 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var shortThreadID: String {
+        guard let currentThreadID else { return "—" }
+        return String(currentThreadID.suffix(8))
+    }
+
+    var shortTurnID: String {
+        guard let activeTurnID else { return "—" }
+        return String(activeTurnID.suffix(8))
+    }
+
+    var workspaceDisplayName: String {
+        URL(fileURLWithPath: workspacePath).lastPathComponent
+    }
+
+    var effectiveWorkingDisplayName: String {
+        URL(fileURLWithPath: effectiveWorkingPath).lastPathComponent
+    }
+
+    var canAdoptEffectiveWorkingDirectory: Bool {
+        !isWorking
+            && !isConversationTransitioning
+            && effectiveWorkingPath != workspacePath
+            && Self.isDirectory(effectiveWorkingPath)
+            && Self.isPath(effectiveWorkingPath, inside: workspacePath)
+    }
+
     init() {
-        workspacePath = Self.defaultWorkspacePath()
+        let initialWorkspacePath = Self.defaultWorkspacePath()
+        workspacePath = initialWorkspacePath
+        effectiveWorkingPath = initialWorkspacePath
 
         audio.onPartialTranscript = { [weak self] text in
             self?.handlePartialVoiceTranscript(text)
@@ -275,6 +367,8 @@ final class AppModel: ObservableObject {
         }
 
         loadSpeechOutputConfiguration()
+        loadWorkingAmbienceConfiguration()
+        resetActivityForWorkspace()
     }
 
     func prepare() {
@@ -294,6 +388,10 @@ final class AppModel: ObservableObject {
     }
 
     func chooseWorkspace() {
+        guard !isWorking, !isConversationTransitioning else {
+            statusText = "Stop or finish the active task before changing the sandbox root."
+            return
+        }
         let panel = NSOpenPanel()
         panel.title = "Choose the workspace Codex may edit"
         panel.message = "Codex Voice will confine coding turns to this folder."
@@ -303,9 +401,63 @@ final class AppModel: ObservableObject {
         panel.directoryURL = URL(fileURLWithPath: workspacePath)
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        workspacePath = url.path
-        UserDefaults.standard.set(url.path, forKey: "workspacePath")
-        disconnectForWorkspaceChange()
+        selectWorkspace(url.path)
+    }
+
+    func revealWorkspaceInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([
+            URL(fileURLWithPath: workspacePath)
+        ])
+    }
+
+    func revealEffectiveWorkingDirectoryInFinder() {
+        NSWorkspace.shared.activateFileViewerSelecting([
+            URL(fileURLWithPath: effectiveWorkingPath)
+        ])
+    }
+
+    func adoptEffectiveWorkingDirectoryAsWorkspace() {
+        guard canAdoptEffectiveWorkingDirectory else { return }
+        selectWorkspace(effectiveWorkingPath)
+    }
+
+    func startNewConversation() {
+        guard !isWorking,
+              !isConversationTransitioning,
+              connectionPhase != .connecting
+        else {
+            statusText = "Finish the active task before starting a new conversation."
+            return
+        }
+
+        // Publish the transition before yielding to the task so a rapid
+        // Reconnect/New conversation click cannot stop `thread/start` midway.
+        isConversationTransitioning = true
+        Task {
+            defer { isConversationTransitioning = false }
+            do {
+                if connectionPhase != .ready || client == nil {
+                    // Preserve the existing mapping until a replacement has
+                    // actually been created. A launch/authentication failure
+                    // must never orphan a resumable conversation.
+                    await connectNow(startFreshConversation: true)
+                    if connectionPhase == .ready {
+                        clearConversationPresentation()
+                        statusText = "New conversation ready in \(workspaceDisplayName)."
+                    }
+                    return
+                }
+
+                guard let client else { return }
+                statusText = "Starting a new conversation in \(workspaceDisplayName)…"
+                let newThread = try await client.startThread(cwd: workspacePath)
+                setCurrentThread(newThread, continuity: .new, persist: true)
+                clearConversationPresentation()
+                statusText = "New conversation ready in \(workspaceDisplayName)."
+            } catch {
+                statusText = "The new conversation could not be created. Your previous conversation is still saved."
+            }
+        }
     }
 
     func showVoiceSettings() {
@@ -356,6 +508,31 @@ final class AppModel: ObservableObject {
         )
         resetPassiveBargeInMonitor()
         audio.configurePassiveBargeIn(enabled: enabled)
+    }
+
+    func setWorkingAmbienceEnabled(_ enabled: Bool) {
+        workingAmbienceEnabled = enabled
+        UserDefaults.standard.set(
+            enabled,
+            forKey: Self.workingAmbienceEnabledDefaultsKey
+        )
+        audio.configureWorkingAmbience(
+            enabled: enabled,
+            gain: workingAmbienceGain
+        )
+    }
+
+    func setWorkingAmbienceGain(_ gain: Double) {
+        let gain = WorkingAudioPolicy.clampedGain(gain)
+        workingAmbienceGain = gain
+        UserDefaults.standard.set(
+            gain,
+            forKey: Self.workingAmbienceGainDefaultsKey
+        )
+        audio.configureWorkingAmbience(
+            enabled: workingAmbienceEnabled,
+            gain: gain
+        )
     }
 
     @discardableResult
@@ -435,6 +612,25 @@ final class AppModel: ObservableObject {
         audio.configurePassiveBargeIn(enabled: passiveBargeInEnabled)
     }
 
+    private func loadWorkingAmbienceConfiguration() {
+        workingAmbienceEnabled = UserDefaults.standard.bool(
+            forKey: Self.workingAmbienceEnabledDefaultsKey
+        )
+        if UserDefaults.standard.object(
+            forKey: Self.workingAmbienceGainDefaultsKey
+        ) != nil {
+            workingAmbienceGain = WorkingAudioPolicy.clampedGain(
+                UserDefaults.standard.double(
+                    forKey: Self.workingAmbienceGainDefaultsKey
+                )
+            )
+        }
+        audio.configureWorkingAmbience(
+            enabled: workingAmbienceEnabled,
+            gain: workingAmbienceGain
+        )
+    }
+
     private func applySpeechOutputConfiguration() {
         do {
             let apiKey = try credentialStore.loadOpenAIAPIKey()
@@ -465,7 +661,10 @@ final class AppModel: ObservableObject {
     }
 
     func connect() {
-        guard connectionPhase != .connecting, !isWorking else { return }
+        guard connectionPhase != .connecting,
+              !isWorking,
+              !isConversationTransitioning
+        else { return }
         Task {
             if client != nil {
                 await resetConnection()
@@ -481,22 +680,27 @@ final class AppModel: ObservableObject {
     func send(text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        guard !isConversationTransitioning else {
+            statusText = "Wait for the conversation change to finish, then try again."
+            return
+        }
         guard !isWorking else {
             statusText = "A turn is active. Use the correction field or speak a correction."
             return
         }
 
         isWorking = true
+        beginLocalTurn(userText: text)
         if handsFreeEnabled {
             reduceConversation(.agentPhaseChanged(.working))
         }
 
         Task {
+            var turnWasStarted = false
             do {
                 try await ensureConnected()
                 guard let client, let thread else { return }
 
-                finalResponse = ""
                 prompt = ""
                 liveTranscript = ""
                 statusText = "Sending instruction to Codex…"
@@ -513,34 +717,37 @@ final class AppModel: ObservableObject {
                         )
                     )
                 )
+                turnWasStarted = true
                 didStartTurn(turn)
 
                 let outcome = try await client.waitForTurnCompletion(turnID: turn.id)
                 handleOutcome(outcome)
             } catch {
-                isWorking = false
-                activeTurn = nil
-                activeTurnID = nil
-                interruptWhenTurnStarts = false
-                queuedStartTurnUtterance = nil
-                if handsFreeEnabled {
-                    reduceConversation(.agentPhaseChanged(.failed))
-                }
-                statusText = error.localizedDescription
+                await handleTurnTransportFailure(
+                    turnWasStarted: turnWasStarted,
+                    requestName: "request"
+                )
             }
         }
     }
 
     func askCalendarToday() {
+        guard !isConversationTransitioning else {
+            statusText = "Wait for the conversation change to finish, then try again."
+            return
+        }
         guard !isWorking else {
             statusText = "Finish or stop the active turn before starting a Calendar request."
             return
         }
         isWorking = true
+        let calendarPrompt = "What meetings do I have today?"
+        beginLocalTurn(userText: calendarPrompt)
         if handsFreeEnabled {
             reduceConversation(.agentPhaseChanged(.working))
         }
         Task {
+            var turnWasStarted = false
             do {
                 try await ensureConnected()
                 guard let client, let thread else { return }
@@ -555,7 +762,6 @@ final class AppModel: ObservableObject {
                     throw CodexClientError.invalidState("Google Calendar is not accessible and enabled")
                 }
 
-                finalResponse = ""
                 let turn = try await client.startTurn(
                     threadID: thread.id,
                     inputs: [
@@ -572,19 +778,15 @@ final class AppModel: ObservableObject {
                         sandbox: .readOnly(networkAccess: false)
                     )
                 )
+                turnWasStarted = true
                 didStartTurn(turn)
                 let outcome = try await client.waitForTurnCompletion(turnID: turn.id)
                 handleOutcome(outcome)
             } catch {
-                isWorking = false
-                activeTurn = nil
-                activeTurnID = nil
-                interruptWhenTurnStarts = false
-                queuedStartTurnUtterance = nil
-                if handsFreeEnabled {
-                    reduceConversation(.agentPhaseChanged(.failed))
-                }
-                statusText = error.localizedDescription
+                await handleTurnTransportFailure(
+                    turnWasStarted: turnWasStarted,
+                    requestName: "Calendar request"
+                )
             }
         }
     }
@@ -608,7 +810,7 @@ final class AppModel: ObservableObject {
                 )
                 statusText = "Correction added to the active turn."
             } catch {
-                statusText = "Could not steer this turn: \(error.localizedDescription)"
+                statusText = "The correction could not be delivered. The active turn is unchanged."
             }
         }
     }
@@ -772,6 +974,7 @@ final class AppModel: ObservableObject {
     }
 
     func stopActiveTask() {
+        audio.workingLocalStop()
         if handsFreeEnabled {
             reduceConversation(.userIntent(.stop, turnAvailability: turnAvailability))
             if activeTurn == nil, !isWorking {
@@ -800,7 +1003,7 @@ final class AppModel: ObservableObject {
                 )
             } catch {
                 interruptedTurnIDs.remove(activeTurn.id)
-                statusText = "Stop request failed: \(error.localizedDescription)"
+                statusText = "Codex did not accept the Stop request. Try Stop again or reconnect."
             }
         }
     }
@@ -1009,9 +1212,11 @@ final class AppModel: ObservableObject {
                 statusText = "Voice cannot approve requests. Use the visible Approve or Decline buttons; you can still say Stop or Go to sleep."
 
             case .interruptActiveTurn:
+                audio.workingLocalStop()
                 interruptActiveTurnOnce()
 
             case .interruptWhenTurnStarts:
+                audio.workingLocalStop()
                 interruptWhenTurnStarts = true
                 statusText = "I will stop the task as soon as Codex returns its turn ID."
             }
@@ -1084,6 +1289,7 @@ final class AppModel: ObservableObject {
     private func didStartTurn(_ turn: TurnHandle) {
         activeTurn = turn
         activeTurnID = turn.id
+        turnsThisLaunch += 1
         interruptedTurnIDs.remove(turn.id)
 
         if interruptWhenTurnStarts {
@@ -1104,9 +1310,26 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func beginLocalTurn(userText: String) {
+        finalResponse = ""
+        turnStartedAt = nil
+        effectiveWorkingPath = workspacePath
+        lastCommandFailure = nil
+        workMilestones = []
+        workActivity = WorkActivity(
+            title: "Sending your request to Codex",
+            detail: "Waiting for App Server to confirm the turn.",
+            workingDirectory: workspacePath,
+            tone: .neutral,
+            occurredAt: Date()
+        )
+        appendConversationMessage(role: .user, text: userText)
+    }
+
     func answerApproval(accept: Bool) {
         guard let approval = pendingApproval, let client else { return }
         pendingApproval = nil
+        audio.workingApprovalChanged(false)
 
         Task {
             do {
@@ -1117,17 +1340,20 @@ final class AppModel: ObservableObject {
                     )
                 } else if accept {
                     pendingApproval = approval
+                    audio.workingApprovalChanged(true)
                     statusText = "This approval type needs a structured answer; it was not auto-approved."
                 } else {
                     try await client.rejectUnsupportedServerRequest(approval.id)
                 }
             } catch {
-                statusText = "Approval response failed: \(error.localizedDescription)"
+                pendingApproval = approval
+                audio.workingApprovalChanged(true)
+                statusText = "The approval response was not delivered. The request remains pending."
             }
         }
     }
 
-    private func connectNow() async {
+    private func connectNow(startFreshConversation: Bool = false) async {
         connectionPhase = .connecting
         statusText = "Locating the installed Codex runtime…"
 
@@ -1153,16 +1379,32 @@ final class AppModel: ObservableObject {
                     "Sign in to Codex or ChatGPT on this Mac, then reconnect."
                 )
             }
-            statusText = "Starting a workspace-scoped Codex thread…"
-            thread = try await client.startThread(cwd: workspacePath)
+            let savedThreadID = loadThreadRegistry().threadID(for: workspacePath)
+            if startFreshConversation {
+                statusText = "Starting a new workspace-scoped Codex conversation…"
+                let newThread = try await client.startThread(cwd: workspacePath)
+                setCurrentThread(newThread, continuity: .new, persist: true)
+            } else if let savedThreadID {
+                statusText = "Resuming this workspace’s Codex conversation…"
+                // A resume failure may be a transient process or transport
+                // failure. Keep the saved ID intact; only the user's explicit
+                // New conversation action is allowed to replace it.
+                let resumedThread = try await client.resumeThread(id: savedThreadID)
+                setCurrentThread(resumedThread, continuity: .resumed, persist: true)
+            } else {
+                statusText = "Starting a workspace-scoped Codex conversation…"
+                let newThread = try await client.startThread(cwd: workspacePath)
+                setCurrentThread(newThread, continuity: .new, persist: true)
+            }
             connectionPhase = .ready
-            statusText = handsFreeEnabled
-                ? "Ready. Hands-free can be woken with its button or ⌃⌥Space."
-                : "Ready. Hold the microphone button or ⌃⌥Space."
+            statusText = "Ready. \(conversationContinuity.label) in \(workspaceDisplayName)."
         } catch {
             let failedClient = client
             client = nil
             thread = nil
+            currentThreadID = nil
+            currentSessionID = nil
+            conversationContinuity = .unavailable
             eventTask?.cancel()
             serverRequestTask?.cancel()
             eventTask = nil
@@ -1170,8 +1412,15 @@ final class AppModel: ObservableObject {
             if let failedClient {
                 await failedClient.stop()
             }
-            connectionPhase = .failed(error.localizedDescription)
-            statusText = error.localizedDescription
+            let safeMessage: String
+            if loadThreadRegistry().threadID(for: workspacePath) != nil,
+               !startFreshConversation {
+                safeMessage = "The saved conversation could not be resumed. It is still preserved; reconnect or choose New conversation."
+            } else {
+                safeMessage = "Codex could not connect. Check the installed runtime and account, then reconnect."
+            }
+            connectionPhase = .failed(safeMessage)
+            statusText = safeMessage
         }
     }
 
@@ -1216,29 +1465,41 @@ final class AppModel: ObservableObject {
         switch event.method {
         case "turn/started":
             statusText = "Codex is working…"
+            turnStartedAt = event.receivedAt
+            if let turnID = event.turnID
+                ?? event.params["turn"]?["id"]?.stringValue
+                ?? activeTurnID {
+                audio.workingTurnStarted(id: turnID)
+                if interruptedTurnIDs.contains(turnID) || interruptWhenTurnStarts {
+                    audio.workingLocalStop()
+                }
+            }
+            workActivity = WorkActivity(
+                title: "Codex is planning and working",
+                detail: "Turn \(String((event.turnID ?? activeTurnID ?? "").suffix(8))) is active.",
+                workingDirectory: workspacePath,
+                tone: .neutral,
+                occurredAt: event.receivedAt
+            )
 
         case "item/started":
-            let type = event.params["item"]?["type"]?.stringValue
-            if type == "commandExecution" {
-                statusText = "Codex is running a command…"
-            } else if type == "mcpToolCall" {
-                let appName = event.params["item"]?["appContext"]?["appName"]?.stringValue
-                    ?? "the connected app"
-                statusText = "Codex is checking \(appName)…"
+            if let item = event.params["item"],
+               let snapshot = SafeActivityParser.parse(item: item) {
+                applyActivitySnapshot(snapshot, occurredAt: event.receivedAt)
             }
 
         case "item/completed":
-            let item = event.params["item"]
-            if item?["type"]?.stringValue == "commandExecution",
-               item?["status"]?.stringValue == "completed",
-               item?["exitCode"]?.intValue == 0 {
-                statusText = "A command completed successfully."
-            } else if item?["type"]?.stringValue == "fileChange",
-                      item?["status"]?.stringValue == "completed" {
-                statusText = "Codex applied a file change."
+            if let item = event.params["item"],
+               let snapshot = SafeActivityParser.parse(item: item) {
+                applyActivitySnapshot(snapshot, occurredAt: event.receivedAt)
             }
 
         case "turn/completed":
+            if let turnID = event.turnID
+                ?? event.params["turn"]?["id"]?.stringValue
+                ?? activeTurnID {
+                audio.workingTurnCompleted(id: turnID)
+            }
             if let status = event.params["turn"]?["status"]?.stringValue {
                 statusText = "Turn \(status)."
             }
@@ -1246,11 +1507,14 @@ final class AppModel: ObservableObject {
         case "serverRequest/resolved":
             if pendingApprovalMatches(event.params["requestId"]) {
                 pendingApproval = nil
+                audio.workingApprovalChanged(false)
             }
 
         case "error":
-            statusText = event.params["error"]?["message"]?.stringValue
-                ?? "Codex reported an error."
+            // Raw App Server errors can contain command output, paths, or
+            // credentials. The visible status surface stays deliberately
+            // generic; the redacted trace remains the diagnostic path.
+            statusText = "Codex reported an error while processing this turn."
 
         default:
             break
@@ -1283,13 +1547,93 @@ final class AppModel: ObservableObject {
             title: title,
             detail: detail.isEmpty ? request.method : detail
         )
+        audio.workingApprovalChanged(true)
+        workActivity = WorkActivity(
+            title: "Your approval is required",
+            detail: title,
+            workingDirectory: effectiveWorkingPath,
+            tone: .warning,
+            occurredAt: request.receivedAt
+        )
         if handsFreeEnabled {
             reduceConversation(.agentPhaseChanged(.awaitingApproval))
         }
     }
 
+    private func applyActivitySnapshot(
+        _ snapshot: SafeActivitySnapshot,
+        occurredAt: Date
+    ) {
+        updateEffectiveWorkingPath(snapshot.cwd)
+
+        let detail: String
+        let tone: ActivityTone
+        switch snapshot.lifecycle {
+        case .inProgress:
+            detail = activityProgressDetail(for: snapshot)
+            tone = .neutral
+            statusText = snapshot.title
+
+        case .succeeded:
+            detail = activitySuccessDetail(for: snapshot)
+            tone = .success
+            statusText = detail
+            recordMilestone(detail, tone: .success)
+
+        case .failed:
+            let suffix = snapshot.exitCode.map { " (exit \($0))" } ?? ""
+            detail = "\(snapshot.title) failed\(suffix)."
+            tone = .failure
+            statusText = detail
+            lastCommandFailure = detail
+            recordMilestone(detail, tone: .failure)
+
+        case .declined:
+            detail = "\(snapshot.title) was declined."
+            tone = .warning
+            statusText = detail
+            recordMilestone(detail, tone: .warning)
+
+        case .unknown:
+            detail = "Codex reported activity without a terminal result yet."
+            tone = .neutral
+        }
+
+        workActivity = WorkActivity(
+            title: snapshot.title,
+            detail: detail,
+            workingDirectory: effectiveWorkingPath,
+            tone: tone,
+            occurredAt: occurredAt
+        )
+    }
+
+    private func activityProgressDetail(for snapshot: SafeActivitySnapshot) -> String {
+        switch snapshot.kind {
+        case .command: return "A verified command is running."
+        case .fileChange: return "Codex is preparing file changes."
+        case .connector: return "A connected app is being used."
+        }
+    }
+
+    private func activitySuccessDetail(for snapshot: SafeActivitySnapshot) -> String {
+        switch snapshot.kind {
+        case .command:
+            return "\(snapshot.title) succeeded."
+        case .fileChange:
+            if let count = snapshot.affectedFileCount {
+                return "Codex changed \(count) file\(count == 1 ? "" : "s")."
+            }
+            return "Codex applied file changes."
+        case .connector:
+            return "\(snapshot.title) completed."
+        }
+    }
+
     private func handleOutcome(_ outcome: TurnOutcome) {
         let completedTurnID = activeTurn?.id
+        pendingApproval = nil
+        audio.workingApprovalChanged(false)
         isWorking = false
         activeTurn = nil
         activeTurnID = nil
@@ -1304,17 +1648,81 @@ final class AppModel: ObservableObject {
             let answer = outcome.finalMessage ?? "Codex completed the turn."
             finalResponse = answer
             statusText = "Codex completed the turn."
+            appendConversationMessage(role: .codex, text: answer)
+            let detail = lastCommandFailure.map {
+                "The turn completed after an earlier command result: \($0) See the final response for the resolution."
+            } ?? "App Server reported a completed turn."
+            recordTerminalActivity(
+                title: "Turn completed",
+                detail: detail,
+                tone: .success
+            )
 
         case .interrupted:
             let answer = "I stopped the task."
             finalResponse = answer
             statusText = "Task interrupted."
+            appendConversationMessage(role: .codex, text: answer)
+            recordTerminalActivity(
+                title: "Task interrupted",
+                detail: "App Server confirmed that the active turn stopped.",
+                tone: .warning
+            )
 
         case .failed:
-            let answer = outcome.errorMessage.map { "The task failed: \($0)" }
-                ?? "The task failed."
+            // Terminal error payloads are not safe to echo into speech or the
+            // activity card because they may contain raw tool output.
+            let answer = "The task failed. Review the safe activity milestones or retry the request."
             finalResponse = answer
             statusText = answer
+            appendConversationMessage(role: .codex, text: answer)
+            recordTerminalActivity(
+                title: "Turn failed",
+                detail: answer,
+                tone: .failure
+            )
+        }
+        turnStartedAt = nil
+    }
+
+    private func handleTurnTransportFailure(
+        turnWasStarted: Bool,
+        requestName: String
+    ) async {
+        if turnWasStarted {
+            // We no longer have an authoritative terminal event. Tear down
+            // the transport so the optional audio cannot imply continued
+            // work, while preserving every verified activity milestone.
+            await resetConnection()
+            statusText = "The Codex connection ended during the active turn. Reconnect to continue."
+            recordTerminalActivity(
+                title: "Connection lost during the turn",
+                detail: "App Server did not report a terminal status. Earlier verified milestones remain visible.",
+                tone: .failure
+            )
+        } else {
+            let connectionMessage: String?
+            if case let .failed(message) = connectionPhase {
+                connectionMessage = message
+            } else {
+                connectionMessage = nil
+            }
+            statusText = connectionMessage
+                ?? "The \(requestName) could not start. Check the Codex connection and try again."
+            recordTerminalActivity(
+                title: "The \(requestName) could not start",
+                detail: "No command, file change, or connector result is claimed from this failed dispatch.",
+                tone: .failure
+            )
+        }
+
+        isWorking = false
+        activeTurn = nil
+        activeTurnID = nil
+        interruptWhenTurnStarts = false
+        queuedStartTurnUtterance = nil
+        if handsFreeEnabled {
+            reduceConversation(.agentPhaseChanged(.failed))
         }
     }
 
@@ -1441,14 +1849,17 @@ final class AppModel: ObservableObject {
         return false
     }
 
-    private func disconnectForWorkspaceChange() {
-        Task {
-            await resetConnection()
-            statusText = "Workspace changed. Connect to start a scoped thread."
+    private func resetConnection() async {
+        let oldClient = detachConnectionState()
+        if let oldClient {
+            await oldClient.stop()
         }
     }
 
-    private func resetConnection() async {
+    /// Removes all authority-bearing references synchronously. This is used
+    /// before publishing a new workspace path so a prompt can never combine
+    /// the old conversation with the new sandbox root.
+    private func detachConnectionState() -> AppServerClient? {
         if handsFreeEnabled {
             reduceConversation(.userIntent(.sleep, turnAvailability: turnAvailability))
         }
@@ -1459,14 +1870,168 @@ final class AppModel: ObservableObject {
         let oldClient = client
         client = nil
         thread = nil
+        currentThreadID = nil
+        currentSessionID = nil
+        conversationContinuity = .unavailable
         activeTurn = nil
         activeTurnID = nil
         eventReducer = EventReducer()
         pendingApproval = nil
+        audio.workingApprovalChanged(false)
+        audio.workingDisconnected()
+        turnStartedAt = nil
         connectionPhase = .disconnected
-        if let oldClient {
-            await oldClient.stop()
+        return oldClient
+    }
+
+    private func setCurrentThread(
+        _ handle: ThreadHandle,
+        continuity: ConversationContinuity,
+        persist: Bool
+    ) {
+        thread = handle
+        currentThreadID = handle.id
+        currentSessionID = handle.sessionID
+        conversationContinuity = continuity
+        if persist {
+            var registry = loadThreadRegistry()
+            registry.setThreadID(handle.id, for: workspacePath)
+            saveThreadRegistry(registry)
         }
+    }
+
+    private func loadThreadRegistry() -> WorkspaceThreadRegistry {
+        guard let data = UserDefaults.standard.data(
+            forKey: Self.workspaceThreadRegistryDefaultsKey
+        ), let decoded = try? JSONDecoder().decode(
+            WorkspaceThreadRegistry.self,
+            from: data
+        ) else {
+            return WorkspaceThreadRegistry()
+        }
+        return decoded
+    }
+
+    private func saveThreadRegistry(_ registry: WorkspaceThreadRegistry) {
+        guard let data = try? JSONEncoder().encode(registry) else { return }
+        UserDefaults.standard.set(data, forKey: Self.workspaceThreadRegistryDefaultsKey)
+    }
+
+    private func selectWorkspace(_ path: String) {
+        guard !isConversationTransitioning else {
+            statusText = "Wait for the conversation change to finish before changing workspaces."
+            return
+        }
+        guard let canonical = WorkspaceThreadRegistry.canonicalWorkspacePath(path),
+              Self.isDirectory(canonical)
+        else {
+            statusText = "That workspace folder is unavailable."
+            return
+        }
+        guard canonical != workspacePath else { return }
+
+        let oldClient = detachConnectionState()
+        workspacePath = canonical
+        effectiveWorkingPath = canonical
+        UserDefaults.standard.set(canonical, forKey: "workspacePath")
+        conversationMessages = []
+        turnsThisLaunch = 0
+        workMilestones = []
+        lastCommandFailure = nil
+        resetActivityForWorkspace()
+        statusText = "Workspace changed. Connect to resume its scoped conversation."
+        Task {
+            if let oldClient {
+                await oldClient.stop()
+            }
+        }
+    }
+
+    private func resetActivityForWorkspace() {
+        effectiveWorkingPath = workspacePath
+        turnStartedAt = nil
+        workActivity = WorkActivity(
+            title: "Ready in \(workspaceDisplayName)",
+            detail: "Writes are confined to the selected sandbox root.",
+            workingDirectory: workspacePath,
+            tone: .neutral,
+            occurredAt: Date()
+        )
+    }
+
+    private func clearConversationPresentation() {
+        eventReducer = EventReducer()
+        turnsThisLaunch = 0
+        conversationMessages = []
+        finalResponse = ""
+        liveTranscript = ""
+        traceRows = []
+        workMilestones = []
+        lastCommandFailure = nil
+        resetActivityForWorkspace()
+    }
+
+    private func appendConversationMessage(
+        role: ConversationMessage.Role,
+        text: String
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        conversationMessages.append(ConversationMessage(
+            role: role,
+            text: trimmed,
+            occurredAt: Date()
+        ))
+        if conversationMessages.count > 16 {
+            conversationMessages.removeFirst(conversationMessages.count - 16)
+        }
+    }
+
+    private func recordMilestone(_ title: String, tone: ActivityTone) {
+        workMilestones.insert(WorkMilestone(
+            title: title,
+            tone: tone,
+            occurredAt: Date()
+        ), at: 0)
+        if workMilestones.count > 5 {
+            workMilestones.removeLast(workMilestones.count - 5)
+        }
+    }
+
+    private func recordTerminalActivity(
+        title: String,
+        detail: String,
+        tone: ActivityTone
+    ) {
+        workActivity = WorkActivity(
+            title: title,
+            detail: detail,
+            workingDirectory: effectiveWorkingPath,
+            tone: tone,
+            occurredAt: Date()
+        )
+        recordMilestone(title, tone: tone)
+    }
+
+    private func updateEffectiveWorkingPath(_ candidate: String?) {
+        guard let candidate,
+              let canonical = WorkspaceThreadRegistry.canonicalWorkspacePath(candidate),
+              Self.isPath(canonical, inside: workspacePath)
+        else { return }
+        effectiveWorkingPath = canonical
+    }
+
+    private static func isDirectory(_ path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+    }
+
+    private static func isPath(_ candidate: String, inside root: String) -> Bool {
+        guard let candidate = WorkspaceThreadRegistry.canonicalWorkspacePath(candidate),
+              let root = WorkspaceThreadRegistry.canonicalWorkspacePath(root)
+        else { return false }
+        return candidate == root || candidate.hasPrefix(root + "/")
     }
 
     private static func defaultWorkspacePath() -> String {

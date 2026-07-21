@@ -81,6 +81,38 @@ struct VoiceSettingsView: View {
                     .textSelection(.enabled)
             }
 
+            VStack(alignment: .leading, spacing: 9) {
+                Toggle(
+                    "Focus ambience while Codex works",
+                    isOn: Binding(
+                        get: { model.workingAmbienceEnabled },
+                        set: { model.setWorkingAmbienceEnabled($0) }
+                    )
+                )
+
+                HStack(spacing: 10) {
+                    Image(systemName: "speaker.wave.1.fill")
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { model.workingAmbienceGain },
+                            set: { model.setWorkingAmbienceGain($0) }
+                        ),
+                        in: 0.01...WorkingAudioPolicy.maximumGain,
+                        step: 0.01
+                    )
+                    .disabled(!model.workingAmbienceEnabled)
+                    Text("\(Int(model.workingAmbienceGain * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+
+                Text("A quiet, locally generated focus bed begins only after App Server confirms an active turn. It ducks for speech, listening, and approvals, and stops at the terminal event.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("OpenAI API key")
@@ -143,6 +175,7 @@ struct VoiceSettingsView: View {
                 Label("Your key is saved in the encrypted macOS login Keychain, never UserDefaults or logs.", systemImage: "lock.fill")
                 Label("For speech output, only the response text is sent to OpenAI; microphone transcription stays on-device.", systemImage: "mic.badge.plus")
                 Label("When natural interruption is enabled, the on-device microphone remains active during OpenAI playback so Apple voice processing can remove speaker echo.", systemImage: "waveform.and.mic")
+                Label("Focus ambience is generated on-device; no song, stream, or additional service is used.", systemImage: "music.note")
                 Label("The natural voice is AI-generated.", systemImage: "sparkles")
                 Label("If cloud speech fails before playback begins, Codex Voice automatically uses Apple speech.", systemImage: "arrow.triangle.branch")
             }
