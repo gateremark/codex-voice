@@ -165,13 +165,15 @@ struct ContentView: View {
             }
 
             VStack(alignment: .leading, spacing: 5) {
-                Text(model.isListening ? "Listening" : model.isSpeaking ? "Speaking" : model.conversationStatusLabel)
+                Text(voiceActivityTitle)
                     .font(.title3.weight(.semibold))
                 Text(model.hotKeyStatus)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Text(model.handsFreeEnabled
-                     ? "Stays available through active work; say “Stop” or “Go to sleep.”"
+                     ? model.passiveBargeInEnabled
+                        ? "Stays available during OpenAI speech; interrupt naturally or say “Stop.”"
+                        : "Stays available through active work; say “Stop” or “Go to sleep.”"
                      : "Tap to listen; Codex sends after a short silence.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -205,6 +207,15 @@ struct ContentView: View {
         }
     }
 
+    private var voiceActivityTitle: String {
+        if model.isListening && model.isSpeaking {
+            return "Speaking · listening for interruption"
+        }
+        if model.isListening { return "Listening" }
+        if model.isSpeaking { return "Speaking" }
+        return model.conversationStatusLabel
+    }
+
     private var pttButton: some View {
         Button {
             model.togglePushToTalk()
@@ -227,6 +238,7 @@ struct ContentView: View {
 
     private var voiceButtonColor: Color {
         if model.handsFreeEnabled {
+            if model.isSpeaking { return .red }
             return model.isHandsFreeAwake ? .indigo : .cyan
         }
         return model.isListening ? .red : .cyan
@@ -234,6 +246,7 @@ struct ContentView: View {
 
     private var voiceButtonIcon: String {
         if model.handsFreeEnabled {
+            if model.isSpeaking { return "stop.fill" }
             return model.isHandsFreeAwake ? "moon.zzz.fill" : "wave.3.right"
         }
         return model.isListening ? "stop.fill" : "mic.fill"
@@ -241,6 +254,7 @@ struct ContentView: View {
 
     private var voiceButtonLabel: String {
         if model.handsFreeEnabled {
+            if model.isSpeaking { return "Interrupt speech and listen" }
             return model.isHandsFreeAwake ? "Put Hands-free to sleep" : "Wake Hands-free"
         }
         return model.isListening ? "Stop listening" : "Start listening"

@@ -59,6 +59,28 @@ struct VoiceSettingsView: View {
                 }
             }
 
+            VStack(alignment: .leading, spacing: 7) {
+                Toggle(
+                    "Natural interruption (experimental)",
+                    isOn: Binding(
+                        get: { model.passiveBargeInEnabled },
+                        set: { model.setPassiveBargeInEnabled($0) }
+                    )
+                )
+                .disabled(
+                    model.speechOutputProvider != .openAI
+                        || !model.hasOpenAIAPIKey
+                        || model.isVoiceConfigurationLocked
+                )
+
+                Text(model.passiveBargeInStatusText)
+                    .font(.caption)
+                    .foregroundStyle(
+                        model.voiceProcessingState.isUnavailable ? .yellow : .secondary
+                    )
+                    .textSelection(.enabled)
+            }
+
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("OpenAI API key")
@@ -120,6 +142,7 @@ struct VoiceSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label("Your key is saved in the encrypted macOS login Keychain, never UserDefaults or logs.", systemImage: "lock.fill")
                 Label("For speech output, only the response text is sent to OpenAI; microphone transcription stays on-device.", systemImage: "mic.badge.plus")
+                Label("When natural interruption is enabled, the on-device microphone remains active during OpenAI playback so Apple voice processing can remove speaker echo.", systemImage: "waveform.and.mic")
                 Label("The natural voice is AI-generated.", systemImage: "sparkles")
                 Label("If cloud speech fails before playback begins, Codex Voice automatically uses Apple speech.", systemImage: "arrow.triangle.branch")
             }
@@ -179,5 +202,12 @@ struct VoiceSettingsView: View {
         case .fallback: return .yellow
         case .failed: return .red
         }
+    }
+}
+
+private extension VoiceProcessingState {
+    var isUnavailable: Bool {
+        if case .unavailable = self { return true }
+        return false
     }
 }

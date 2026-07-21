@@ -54,14 +54,40 @@ Implemented and verified without a credential:
   as PCM, and a drain watchdog prevents a missing playback callback from
   permanently blocking Hands-free.
 
-Manual credentialed checks still required on the demo Mac:
+Live credentialed checks passed on the demo Mac:
 
-1. Save a project API key through Voice Settings and confirm it is present
-   after relaunch without appearing in preferences, traces, or logs.
-2. Test `Marin`, hear intelligible speech, and observe the status progress from
-   streaming to ready.
-3. Start a longer answer and interrupt it locally; no stale audio may resume.
-4. Complete a normal hands-free turn; the follow-up microphone must reopen
+- A project API key was accepted through Voice Settings and reported as stored
+  in Keychain without appearing in Voice Trace.
+- `Marin` spoke both the test phrase and a real Codex final response; the user
+  confirmed the voice quality and the UI returned to ready.
+
+Manual checks still required on the demo Mac:
+
+1. Relaunch after saving the key and confirm Keychain restores availability.
+2. Start a longer answer and interrupt it locally; no stale audio may resume.
+3. Complete a normal hands-free turn; the follow-up microphone must reopen
    only after streamed playback and the echo cooldown finish.
-5. Temporarily use an invalid key and verify Apple fallback begins before any
+4. Temporarily use an invalid key and verify Apple fallback begins before any
    cloud audio, without speaking the answer twice.
+
+## Passive barge-in acceptance gate
+
+The implementation is opt-in until all of these pass:
+
+1. Built-in speakers and microphone at high output volume never submit the
+   assistant's spoken text as user input.
+2. Saying “Actually, summarize that in two sentences” during a long response
+   stops local playback, submits one follow-up, and never resumes stale audio.
+3. Saying “Stop” during active work stops audio first, requests exactly one
+   interruption, and waits for App Server's terminal interrupted status.
+4. Switching between built-in audio and headphones abandons partial speech
+   safely, does not crash, and starts a fresh recognizer with the new format.
+5. Sleeping Hands-free stops the engine and clears the macOS microphone
+   indicator; waking prepares voice processing before capture resumes.
+6. If voice processing cannot start on an audio route, the app reports that
+   limitation and retains explicit button/shortcut interruption.
+7. A short reply remains half-duplex and cannot self-submit a segmented or
+   near-match recognition hypothesis.
+8. A terminal answer replacing progress speech cancels the cumulative passive
+   recognizer, stays half-duplex for that handoff, and opens one clean listener
+   after completion.

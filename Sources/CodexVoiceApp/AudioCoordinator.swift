@@ -5,8 +5,9 @@ import Speech
 
 /// Owns the app's sole microphone engine and all Apple speech resources.
 ///
-/// The implementation is deliberately half-duplex: starting push-to-talk
-/// immediately stops TTS, while speaking cancels any active recognition.
+/// Explicit push-to-talk always interrupts playback. When Apple voice
+/// processing is available, an already-running hands-free listener may remain
+/// active during engine-owned OpenAI playback for guarded passive barge-in.
 @MainActor
 public final class AudioCoordinator: NSObject, SpeechProviding {
     public let localeIdentifier: String
@@ -20,6 +21,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     public var onSpeakingChanged: ((Bool) -> Void)?
     public var onError: ((SpeechLayerError) -> Void)?
     public var onSpeechOutputEvent: ((SpeechOutputEvent) -> Void)?
+    public var onVoiceProcessingStateChanged: ((VoiceProcessingState) -> Void)?
 
     public private(set) var isListening = false
     public private(set) var isSpeaking = false
@@ -50,6 +52,10 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     private var cloudStreamFinished = false
     private var cloudStreamFailed = false
     private var cloudAudioStarted = false
+    private var passiveBargeInRequested = false
+    private var voiceProcessingState: VoiceProcessingState = .disabled
+    private var isHandlingEngineConfigurationChange = false
+    private var configurationRecoveryTask: Task<Void, Never>?
 
     private let silenceEndpointNanoseconds: UInt64 = 1_600_000_000
     private let finalizationFallbackNanoseconds: UInt64 = 1_200_000_000
@@ -80,6 +86,20 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             to: audioEngine.mainMixerNode,
             format: streamingFormat
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(audioEngineConfigurationChanged(_:)),
+            name: .AVAudioEngineConfigurationChange,
+            object: audioEngine
+        )
+    }
+
+    public var canPreserveRecognitionDuringNaturalSpeech: Bool {
+        passiveBargeInRequested
+            && voiceProcessingState == .ready
+            && speechOutputProvider == .openAI
+            && openAISpeechTransport != nil
+            && isListening
     }
 
     public var authorization: SpeechAuthorization {
@@ -147,6 +167,8 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             )
         }
 
+        prepareVoiceProcessingIfRequested()
+
         let inputNode = audioEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -185,7 +207,9 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         inputNode.installTap(
             onBus: 0,
             bufferSize: 1_024,
-            format: inputFormat
+            // The input node cannot perform format conversion. Passing nil
+            // uses its post-voice-processing hardware format for this route.
+            format: nil
         ) { buffer, _ in
             // Apple's request is designed to receive buffers from this tap.
             // Keep this real-time callback free of conversion and allocation.
@@ -235,12 +259,75 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         }
     }
 
-    public func speak(_ text: String) {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+    public func configurePassiveBargeIn(enabled: Bool) {
+        passiveBargeInRequested = enabled
+        if !enabled {
+            updateVoiceProcessingState(.disabled)
+        } else if audioEngine.inputNode.isVoiceProcessingEnabled,
+                  audioEngine.outputNode.isVoiceProcessingEnabled {
+            updateVoiceProcessingState(.ready)
+        } else {
+            updateVoiceProcessingState(.preparing)
+        }
+    }
 
-        cancelRecognition()
+    private func prepareVoiceProcessingIfRequested() {
+        guard passiveBargeInRequested else { return }
+        guard !audioEngine.isRunning else {
+            updateVoiceProcessingState(.unavailable(
+                "Voice processing can only be enabled while the audio engine is stopped."
+            ))
+            return
+        }
+
+        let inputNode = audioEngine.inputNode
+        _ = audioEngine.outputNode
+        do {
+            if !inputNode.isVoiceProcessingEnabled {
+                try inputNode.setVoiceProcessingEnabled(true)
+            }
+            inputNode.isVoiceProcessingBypassed = false
+            guard inputNode.isVoiceProcessingEnabled,
+                  audioEngine.outputNode.isVoiceProcessingEnabled
+            else {
+                throw SpeechLayerError.audioEngineStartFailed(
+                    description: "macOS did not enable voice processing on both audio I/O nodes."
+                )
+            }
+            updateVoiceProcessingState(.ready)
+        } catch {
+            updateVoiceProcessingState(.unavailable(error.localizedDescription))
+        }
+    }
+
+    private func updateVoiceProcessingState(_ state: VoiceProcessingState) {
+        guard voiceProcessingState != state else { return }
+        voiceProcessingState = state
+        onVoiceProcessingStateChanged?(state)
+    }
+
+    public func speak(_ text: String) {
+        _ = speak(text, allowingPassiveBargeIn: false)
+    }
+
+    /// Returns true only when the existing recognition request was preserved
+    /// as a voice-processed barge-in monitor for this utterance.
+    @discardableResult
+    public func speak(
+        _ text: String,
+        allowingPassiveBargeIn: Bool
+    ) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+
         stopSpeaking()
+        // stopSpeaking() reports its transition synchronously. Determine the
+        // truth only after app callbacks had a chance to invalidate capture.
+        let preservesRecognition = allowingPassiveBargeIn
+            && canPreserveRecognitionDuringNaturalSpeech
+        if !preservesRecognition {
+            cancelRecognition()
+        }
 
         if speechOutputProvider == .openAI, let openAISpeechTransport {
             speakWithOpenAI(
@@ -248,13 +335,14 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
                 transport: openAISpeechTransport,
                 generation: speechGeneration
             )
-            return
+            return preservesRecognition
         }
 
         if speechOutputProvider == .openAI {
             onSpeechOutputEvent?(.appleFallback(reason: "No OpenAI API key is configured."))
         }
         speakWithApple(text)
+        return false
     }
 
     private func speakWithApple(_ text: String) {
@@ -272,15 +360,13 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         streamingSpeechTask = nil
         streamingPlayer.stop()
         resetStreamingState()
-        if audioEngine.isRunning, !isListening {
-            audioEngine.stop()
-        }
 
         currentUtteranceID = nil
         if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
             _ = speechSynthesizer.stopSpeaking(at: .immediate)
         }
         setSpeaking(false)
+        stopEngineIfIdle()
     }
 
     private func speakWithOpenAI(
@@ -398,12 +484,10 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         else { return }
 
         streamingPlayer.stop()
-        if audioEngine.isRunning, !isListening {
-            audioEngine.stop()
-        }
         let completedSuccessfully = !cloudStreamFailed
         resetStreamingState()
         setSpeaking(false)
+        stopEngineIfIdle()
         if completedSuccessfully {
             onSpeechOutputEvent?(.openAICompleted)
         }
@@ -420,8 +504,11 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         cloudStreamFailed = true
 
         if !cloudAudioStarted {
+            // AVSpeechSynthesizer renders outside this engine-owned echo
+            // reference. Fall back to the proven half-duplex path.
+            cancelRecognition()
             streamingPlayer.stop()
-            if audioEngine.isRunning, !isListening {
+            if audioEngine.isRunning {
                 audioEngine.stop()
             }
             resetStreamingState()
@@ -469,11 +556,9 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             else { return }
 
             self.streamingPlayer.stop()
-            if self.audioEngine.isRunning, !self.isListening {
-                self.audioEngine.stop()
-            }
             self.resetStreamingState()
             self.setSpeaking(false)
+            self.stopEngineIfIdle()
             self.onError?(.synthesisFailed(
                 description: "Natural-voice playback did not finish after the audio stream ended."
             ))
@@ -488,6 +573,57 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         cloudStreamFinished = false
         cloudStreamFailed = false
         cloudAudioStarted = false
+    }
+
+    @objc nonisolated private func audioEngineConfigurationChanged(
+        _ notification: Notification
+    ) {
+        Task { @MainActor [weak self] in
+            self?.scheduleAudioEngineConfigurationRecovery()
+        }
+    }
+
+    private func scheduleAudioEngineConfigurationRecovery() {
+        configurationRecoveryTask?.cancel()
+        configurationRecoveryTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 200_000_000)
+            } catch {
+                return
+            }
+            self?.recoverFromAudioEngineConfigurationChange()
+        }
+    }
+
+    private func recoverFromAudioEngineConfigurationChange() {
+        guard !isHandlingEngineConfigurationChange else { return }
+        configurationRecoveryTask = nil
+
+        // Local graph setup can also publish a configuration notification.
+        // If active audio is still running, there is nothing to rebuild. Idle
+        // notifications likewise have no session owner to recover.
+        guard isListening || isSpeaking else {
+            if passiveBargeInRequested {
+                updateVoiceProcessingState(.preparing)
+            }
+            return
+        }
+        guard !audioEngine.isRunning else { return }
+
+        isHandlingEngineConfigurationChange = true
+
+        // A hardware format change already stopped and uninitialized the
+        // engine. Abandon partial output and capture; never replay speech that
+        // may already have been heard. The conversation adapter will rearm a
+        // fresh listener through its existing epoch-checked path.
+        stopSpeaking()
+        cancelRecognition()
+        if passiveBargeInRequested {
+            updateVoiceProcessingState(.preparing)
+        }
+
+        isHandlingEngineConfigurationChange = false
+        onError?(.audioConfigurationChanged)
     }
 
     private func handleRecognitionUpdate(
@@ -542,14 +678,17 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             audioEngine.inputNode.removeTap(onBus: 0)
             inputTapInstalled = false
         }
-        if audioEngine.isRunning {
-            audioEngine.stop()
-        }
         if !recognitionRequestEnded {
             recognitionRequest?.endAudio()
             recognitionRequestEnded = true
         }
         setListening(false)
+        stopEngineIfIdle()
+    }
+
+    private func stopEngineIfIdle() {
+        guard audioEngine.isRunning, !isListening, !isSpeaking else { return }
+        audioEngine.stop()
     }
 
     private func invalidateRecognitionSession(cancelTask: Bool) {

@@ -15,6 +15,7 @@ directly.
 - Streamed OpenAI PCM speech (`gpt-4o-mini-tts`) with selectable voices.
 - Local `AVSpeechSynthesizer` fallback and half-duplex barge-in.
 - OpenAI credentials stored only in the encrypted macOS login Keychain.
+- Opt-in, echo-processed natural interruption during OpenAI playback.
 - Global hold-to-talk shortcut: Control-Option-Space.
 - Codex App Server over JSONL/stdio with the required initialization handshake.
 - Existing Codex authentication through the installed runtime.
@@ -87,6 +88,11 @@ To enable the optional natural voice:
    **Save and use**. Do not paste the key into a Codex prompt or terminal.
 4. Choose **Test voice**. The status card reports streaming, success, or the
    privacy-safe reason that Apple fallback was used.
+5. After basic playback succeeds, optionally enable **Natural interruption
+   (experimental)**. It initializes Apple voice processing when Hands-free
+   next wakes; the microphone remains active during longer OpenAI replies.
+   Short replies intentionally stay half-duplex because they finish before a
+   reliable echo-versus-human decision is useful.
 
 For speech output, only the approved text to be spoken is sent to OpenAI. Live
 microphone transcription remains on-device in this build. The natural voice is
@@ -168,8 +174,8 @@ Codex for conversation and tool authority.
    sleep/wake, and interruption on the target Mac.
 2. Run a credentialed latency/fallback matrix for the new OpenAI streamed TTS
    path on speakers and headphones.
-3. Enable voice-processing I/O and verify full-duplex barge-in before adding a
-   local wake provider; retain the global shortcut permanently.
+3. Complete the built-in-speaker, headphones, route-change, and false-echo
+   acceptance matrix for the opt-in full-duplex barge-in implementation.
 4. Pilot turn-aware STT and A/B natural voices using recorded Codex responses.
 5. Add concise earcons/working audio with capture/TTS exclusion tests.
 6. Expand recorded approval fixtures and App Server transport tests.

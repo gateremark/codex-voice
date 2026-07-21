@@ -121,6 +121,21 @@ matrix remains the exit gate.
 Exit: the user can interrupt spoken output naturally and Codex continues from
 the resulting authoritative state.
 
+Implementation status (2026-07-21): an opt-in OpenAI-only path now enables
+Apple voice processing while the engine is stopped, preserves the on-device
+recognizer during engine-owned PCM playback, and gates passive hypotheses
+against the spoken reference. Two sustained, compatible, non-echo hypotheses
+are required before local audio stops; only the later final transcript reaches
+the existing Stop/steer/new-turn router. An exact local Stop may commit from a
+single final recognition result only when it does not resemble current speech.
+Short narration and Apple fallback remain half-duplex. Capture ownership is
+epoch-bound. Replacing an in-flight narration is also half-duplex so cumulative
+Apple recognition text from the old utterance cannot contaminate the new echo
+reference. An audio configuration change rearms the same listening purpose
+instead of behaving like a silence timeout. Hardware and route-change
+acceptance is still required before enabling this by default or beginning
+wake-word integration.
+
 ### Phase D — turn-aware cloud STT
 
 - Add a provider-neutral streaming transcription interface.

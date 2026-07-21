@@ -136,10 +136,15 @@ final class ConversationSessionTests: XCTestCase {
         let stopEffects = stoppingReducer.reduce(
             .userIntent(.stop, turnAvailability: .active)
         )
-        XCTAssertEqual(stoppingReducer.state.phase, .engaged)
+        XCTAssertEqual(stoppingReducer.state.phase, .listening(.correction))
         XCTAssertTrue(stopEffects.contains(.interruptActiveTurn))
         XCTAssertTrue(stopEffects.contains(.cancelRecognition))
         XCTAssertTrue(stopEffects.contains(.stopSpeech))
+        XCTAssertTrue(
+            stopEffects.contains(
+                .beginListening(.correction, epoch: stoppingReducer.state.epoch)
+            )
+        )
 
         var startingReducer = engagedReducer(agentPhase: .working)
         let startingEffects = startingReducer.reduce(
@@ -173,6 +178,137 @@ final class ConversationSessionTests: XCTestCase {
         XCTAssertEqual(reducer.state.speechEpoch, speechEpoch)
         XCTAssertTrue(effects.contains(.cancelRecognition))
         XCTAssertTrue(effects.contains(.speakNarration(epoch: speechEpoch)))
+    }
+
+    func testBargeInDuringActiveWorkStopsSpeechWithoutRestartingRecognition() throws {
+        var reducer = engagedReducer(agentPhase: .working)
+        let speechEpoch = try XCTUnwrap(
+            reducer.reduce(.narrationRequested(.progress)).speechEpoch
+        )
+
+        let effects = reducer.reduce(.bargeInCommitted(speechEpoch: speechEpoch))
+
+        XCTAssertEqual(reducer.state.phase, .listening(.correction))
+        XCTAssertEqual(reducer.state.epoch, speechEpoch + 1)
+        XCTAssertNil(reducer.state.speechEpoch)
+        XCTAssertEqual(effects, [
+            .cancelSessionTimer,
+            .adoptExistingListening(.correction, epoch: speechEpoch + 1),
+            .stopSpeech
+        ])
+        XCTAssertFalse(effects.contains(.cancelRecognition))
+        XCTAssertFalse(effects.hasEchoCooldown)
+    }
+
+    func testBargeInAfterTerminalSpeechMovesDirectlyToFollowUp() throws {
+        var reducer = engagedReducer(agentPhase: .completed)
+        let speechEpoch = try XCTUnwrap(
+            reducer.reduce(.narrationRequested(.terminal)).speechEpoch
+        )
+
+        let effects = reducer.reduce(.bargeInCommitted(speechEpoch: speechEpoch))
+
+        XCTAssertEqual(reducer.state.phase, .listening(.followUp))
+        XCTAssertNil(reducer.state.speechEpoch)
+        XCTAssertNil(reducer.state.resumeAfterCooldown)
+        XCTAssertEqual(effects, [
+            .cancelSessionTimer,
+            .adoptExistingListening(.followUp, epoch: speechEpoch + 1),
+            .stopSpeech
+        ])
+        XCTAssertFalse(effects.contains(.cancelRecognition))
+        XCTAssertFalse(effects.hasEchoCooldown)
+        XCTAssertFalse(effects.hasListeningTimeout)
+    }
+
+    func testStaleBargeInCannotStopNewSpeechOrChangeSession() throws {
+        var reducer = engagedReducer(agentPhase: .working)
+        let staleSpeechEpoch = try XCTUnwrap(
+            reducer.reduce(.narrationRequested(.progress)).speechEpoch
+        )
+        reducer.reduce(.activate(requiresEchoCooldown: false))
+        let stateBeforeStaleEvent = reducer.state
+
+        let effects = reducer.reduce(
+            .bargeInCommitted(speechEpoch: staleSpeechEpoch)
+        )
+
+        XCTAssertTrue(effects.isEmpty)
+        XCTAssertEqual(reducer.state, stateBeforeStaleEvent)
+    }
+
+    func testStopDuringTerminalBargeInRearmsFollowUpListening() throws {
+        var reducer = engagedReducer(agentPhase: .completed)
+        let speechEpoch = try XCTUnwrap(
+            reducer.reduce(.narrationRequested(.terminal)).speechEpoch
+        )
+        reducer.reduce(.bargeInCommitted(speechEpoch: speechEpoch))
+
+        let effects = reducer.reduce(
+            .userIntent(.stop, turnAvailability: .idle)
+        )
+
+        XCTAssertEqual(reducer.state.phase, .listening(.followUp))
+        XCTAssertTrue(effects.contains(.cancelRecognition))
+        XCTAssertTrue(effects.contains(.stopSpeech))
+        XCTAssertTrue(effects.contains(
+            .beginListening(.followUp, epoch: reducer.state.epoch)
+        ))
+        XCTAssertTrue(effects.hasListeningTimeout)
+        XCTAssertFalse(effects.contains(.interruptActiveTurn))
+    }
+
+    func testAudioCaptureInterruptionRearmsEveryListeningPurpose() {
+        for purpose in [
+            ListeningPurpose.initialCommand,
+            .correction,
+            .followUp
+        ] {
+            var reducer = ConversationSessionReducer(state: ConversationSessionState(
+                phase: .listening(purpose),
+                epoch: 17,
+                agentPhase: purpose == .correction ? .working : .completed
+            ))
+
+            let effects = reducer.reduce(.audioCaptureInterrupted(epoch: 17))
+
+            XCTAssertEqual(reducer.state.phase, .listening(purpose))
+            XCTAssertEqual(reducer.state.epoch, 18)
+            XCTAssertTrue(effects.contains(.cancelRecognition))
+            XCTAssertTrue(effects.contains(.beginListening(purpose, epoch: 18)))
+            XCTAssertEqual(effects.hasListeningTimeout, purpose != .correction)
+            XCTAssertTrue(
+                reducer.reduce(.audioCaptureInterrupted(epoch: 17)).isEmpty
+            )
+        }
+    }
+
+    func testStaleAudioCaptureInterruptionCannotWakeDormantSession() {
+        var reducer = ConversationSessionReducer()
+        reducer.reduce(.activate(requiresEchoCooldown: false))
+        let staleEpoch = reducer.state.epoch
+        reducer.reduce(.userIntent(.sleep, turnAvailability: .idle))
+
+        XCTAssertTrue(
+            reducer.reduce(.audioCaptureInterrupted(epoch: staleEpoch)).isEmpty
+        )
+        XCTAssertEqual(reducer.state.phase, .dormant)
+    }
+
+    func testReplacingProgressWithTerminalIgnoresOldSpeechCompletion() throws {
+        var reducer = engagedReducer(agentPhase: .working)
+        let oldSpeechEpoch = try XCTUnwrap(
+            reducer.reduce(.narrationRequested(.progress)).speechEpoch
+        )
+        reducer.reduce(.agentPhaseChanged(.completed))
+        let terminalEffects = reducer.reduce(.narrationRequested(.terminal))
+        let terminalSpeechEpoch = try XCTUnwrap(terminalEffects.speechEpoch)
+
+        XCTAssertTrue(
+            reducer.reduce(.speechFinished(epoch: oldSpeechEpoch)).isEmpty
+        )
+        XCTAssertEqual(reducer.state.speechEpoch, terminalSpeechEpoch)
+        XCTAssertEqual(reducer.state.epoch, terminalSpeechEpoch)
     }
 
     func testProgressSpeechRearmsTimerFreeCorrectionListening() throws {
@@ -298,6 +434,13 @@ private extension Array where Element == ConversationSessionEffect {
     var hasListeningTimeout: Bool {
         contains { effect in
             if case .scheduleListeningTimeout = effect { return true }
+            return false
+        }
+    }
+
+    var hasEchoCooldown: Bool {
+        contains { effect in
+            if case .scheduleEchoCooldown = effect { return true }
             return false
         }
     }

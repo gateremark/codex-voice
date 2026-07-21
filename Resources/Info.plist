@@ -27,11 +27,10 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Codex Voice uses the microphone while push-to-talk is active so it can hear your command.</string>
+    <string>Codex Voice uses the microphone for push-to-talk, hands-free commands, and optional interruption while it speaks.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Codex Voice uses speech recognition to turn spoken coding commands into text.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
 </plist>
-

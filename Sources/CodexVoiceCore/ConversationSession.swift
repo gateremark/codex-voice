@@ -50,9 +50,15 @@ public enum ConversationSessionEvent: Equatable, Sendable {
     /// user transcript. This preserves capture priority without leaving a
     /// terminal response deferred behind timer-free correction listening.
     case yieldListeningForNarration(ConversationNarrationKind)
+    /// Passive recognition has confirmed human speech during the narration
+    /// that owns this epoch. Recognition remains open for the correction.
+    case bargeInCommitted(speechEpoch: UInt64)
     case speechFinished(epoch: UInt64)
     case cooldownElapsed(epoch: UInt64)
     case listeningTimedOut(epoch: UInt64)
+    /// The audio graph was invalidated while this epoch owned capture. Unlike
+    /// a no-speech timeout, the same listening purpose must be rearmed.
+    case audioCaptureInterrupted(epoch: UInt64)
 }
 
 /// Side effects for AppModel to interpret. Timer and callback effects carry
@@ -65,6 +71,9 @@ public enum ConversationSessionEffect: Equatable, Sendable {
     case resumeWakeMonitoring
 
     case beginListening(ListeningPurpose, epoch: UInt64)
+    /// A passive listener survived playback and now belongs to a new session
+    /// epoch. The adapter updates ownership without opening a second capture.
+    case adoptExistingListening(ListeningPurpose, epoch: UInt64)
     case scheduleListeningTimeout(ListeningPurpose, epoch: UInt64)
     case scheduleEchoCooldown(epoch: UInt64)
 
@@ -137,6 +146,9 @@ public struct ConversationSessionReducer: Sendable {
         case let .yieldListeningForNarration(kind):
             return yieldListeningForNarration(kind)
 
+        case let .bargeInCommitted(speechEpoch):
+            return commitBargeIn(speechEpoch: speechEpoch)
+
         case let .speechFinished(epoch):
             return finishSpeech(epoch: epoch)
 
@@ -145,6 +157,9 @@ public struct ConversationSessionReducer: Sendable {
 
         case let .listeningTimedOut(epoch):
             return handleListeningTimeout(epoch: epoch)
+
+        case let .audioCaptureInterrupted(epoch):
+            return recoverInterruptedCapture(epoch: epoch)
         }
     }
 
@@ -225,22 +240,29 @@ public struct ConversationSessionReducer: Sendable {
             ]
 
         case .stop:
-            _ = advanceEpoch()
-            state.phase = .engaged
+            let purpose: ListeningPurpose =
+                turnAvailability == .idle && !state.agentPhase.keepsConversationAwake
+                ? .followUp
+                : .correction
+            let listeningEpoch = advanceEpoch()
+            state.phase = .listening(purpose)
             var effects: [ConversationSessionEffect] = [
                 .cancelSessionTimer,
                 .cancelRecognition,
                 .stopSpeech,
-                .resumeWakeMonitoring
+                .suspendWakeMonitoring
             ]
-            guard state.agentPhase.keepsConversationAwake else {
-                return effects
-            }
+            effects.append(contentsOf: listeningEffects(
+                purpose: purpose,
+                epoch: listeningEpoch
+            ))
             switch turnAvailability {
             case .active:
                 effects.append(.interruptActiveTurn)
-            case .starting, .idle:
+            case .starting:
                 effects.append(.interruptWhenTurnStarts)
+            case .idle:
+                break
             }
             return effects
 
@@ -368,6 +390,28 @@ public struct ConversationSessionReducer: Sendable {
         ]
     }
 
+    private mutating func commitBargeIn(
+        speechEpoch: UInt64
+    ) -> [ConversationSessionEffect] {
+        guard speechEpoch == state.epoch,
+              state.speechEpoch == speechEpoch
+        else { return [] }
+
+        let purpose: ListeningPurpose = state.agentPhase.keepsConversationAwake
+            ? .correction
+            : .followUp
+        _ = advanceEpoch()
+        state.phase = .listening(purpose)
+
+        // Passive recognition already owns the microphone. In particular,
+        // do not tear it down or insert an echo cooldown after real speech.
+        return [
+            .cancelSessionTimer,
+            .adoptExistingListening(purpose, epoch: state.epoch),
+            .stopSpeech
+        ]
+    }
+
     private mutating func finishCooldown(
         epoch: UInt64
     ) -> [ConversationSessionEffect] {
@@ -421,6 +465,22 @@ public struct ConversationSessionReducer: Sendable {
             .cancelRecognition,
             .resumeWakeMonitoring
         ]
+    }
+
+    private mutating func recoverInterruptedCapture(
+        epoch: UInt64
+    ) -> [ConversationSessionEffect] {
+        guard epoch == state.epoch,
+              case let .listening(purpose) = state.phase
+        else { return [] }
+
+        let nextEpoch = advanceEpoch()
+        state.phase = .listening(purpose)
+        return [
+            .cancelSessionTimer,
+            .cancelRecognition,
+            .suspendWakeMonitoring
+        ] + listeningEffects(purpose: purpose, epoch: nextEpoch)
     }
 
     /// Correction listening intentionally has no no-speech timer. It remains

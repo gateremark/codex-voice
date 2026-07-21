@@ -105,6 +105,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var hasOpenAIAPIKey = false
     @Published private(set) var naturalVoicePhase: NaturalVoicePhase = .apple
     @Published private(set) var isTestingVoice = false
+    @Published private(set) var passiveBargeInEnabled = false
+    @Published private(set) var voiceProcessingState: VoiceProcessingState = .disabled
 
     let audio = AudioCoordinator()
 
@@ -131,10 +133,13 @@ final class AppModel: ObservableObject {
     private var queuedStartTurnUtterance: String?
     private var interruptWhenTurnStarts = false
     private var interruptedTurnIDs: Set<String> = []
+    private var bargeInGate: BargeInGate?
+    private var bargeInNarrationEpoch: UInt64?
     private let credentialStore = KeychainCredentialStore()
 
     private static let speechOutputProviderDefaultsKey = "speechOutputProvider"
     private static let openAIVoiceDefaultsKey = "openAIVoice"
+    private static let passiveBargeInDefaultsKey = "passiveBargeInEnabled"
 
     var conversationStatusLabel: String {
         guard handsFreeEnabled else { return "Push-to-talk" }
@@ -169,6 +174,23 @@ final class AppModel: ObservableObject {
             && !isTestingVoice
     }
 
+    var passiveBargeInStatusText: String {
+        guard passiveBargeInEnabled else {
+            return "Natural interruption is off; the microphone button and shortcut still interrupt immediately."
+        }
+        guard speechOutputProvider == .openAI, hasOpenAIAPIKey else {
+            return "Natural interruption requires OpenAI natural voice; Apple fallback remains half-duplex."
+        }
+        switch voiceProcessingState {
+        case .disabled, .preparing:
+            return "Echo processing will initialize the next time Hands-free starts listening."
+        case .ready:
+            return "Echo-processed natural interruption is ready."
+        case let .unavailable(reason):
+            return "Natural interruption is unavailable on this audio route: \(reason)"
+        }
+    }
+
     init() {
         workspacePath = Self.defaultWorkspacePath()
 
@@ -196,6 +218,13 @@ final class AppModel: ObservableObject {
             self.isSpeaking = speaking
             if !speaking {
                 self.isTestingVoice = false
+                if self.bargeInNarrationEpoch != nil {
+                    // Normal playback ended before the passive gate committed.
+                    // Tear down that special monitor; the existing cooldown
+                    // will open a clean follow-up/correction listener.
+                    self.resetPassiveBargeInMonitor()
+                    self.audio.cancelRecognition()
+                }
             }
             if !speaking,
                self.handsFreeEnabled,
@@ -207,14 +236,27 @@ final class AppModel: ObservableObject {
         audio.onError = { [weak self] error in
             guard let self else { return }
             self.statusText = error.localizedDescription
+            switch error {
+            case .audioConfigurationChanged, .recognitionFailed:
+                if self.handsFreeEnabled,
+                   case .listening = self.conversationPhase,
+                   let epoch = self.activeListeningEpoch {
+                    self.reduceConversation(.audioCaptureInterrupted(epoch: epoch))
+                }
+                return
+            case .noSpeechDetected:
+                if self.handsFreeEnabled,
+                   case .listening = self.conversationPhase,
+                   let epoch = self.activeListeningEpoch {
+                    self.reduceConversation(.listeningTimedOut(epoch: epoch))
+                }
+                return
+            default:
+                break
+            }
             if case let .synthesisFailed(description) = error {
                 self.naturalVoicePhase = .failed(description)
                 self.isTestingVoice = false
-            }
-            if self.handsFreeEnabled,
-               case .listening = self.conversationPhase,
-               let epoch = self.activeListeningEpoch {
-                self.reduceConversation(.listeningTimedOut(epoch: epoch))
             }
         }
         audio.onSpeechOutputEvent = { [weak self] event in
@@ -227,6 +269,9 @@ final class AppModel: ObservableObject {
             case let .appleFallback(reason):
                 self.naturalVoicePhase = .fallback(reason)
             }
+        }
+        audio.onVoiceProcessingStateChanged = { [weak self] state in
+            self?.voiceProcessingState = state
         }
 
         loadSpeechOutputConfiguration()
@@ -295,6 +340,22 @@ final class AppModel: ObservableObject {
             forKey: Self.openAIVoiceDefaultsKey
         )
         applySpeechOutputConfiguration()
+    }
+
+    func setPassiveBargeInEnabled(_ enabled: Bool) {
+        guard !isVoiceConfigurationLocked else {
+            naturalVoicePhase = .failed(
+                "Put Hands-free to sleep before changing natural interruption."
+            )
+            return
+        }
+        passiveBargeInEnabled = enabled
+        UserDefaults.standard.set(
+            enabled,
+            forKey: Self.passiveBargeInDefaultsKey
+        )
+        resetPassiveBargeInMonitor()
+        audio.configurePassiveBargeIn(enabled: enabled)
     }
 
     @discardableResult
@@ -367,7 +428,11 @@ final class AppModel: ObservableObject {
         ), let voice = OpenAIVoice(rawValue: rawVoice) {
             openAIVoice = voice
         }
+        passiveBargeInEnabled = UserDefaults.standard.bool(
+            forKey: Self.passiveBargeInDefaultsKey
+        )
         applySpeechOutputConfiguration()
+        audio.configurePassiveBargeIn(enabled: passiveBargeInEnabled)
     }
 
     private func applySpeechOutputConfiguration() {
@@ -565,14 +630,45 @@ final class AppModel: ObservableObject {
     }
 
     private func handlePartialVoiceTranscript(_ text: String) {
-        liveTranscript = text
-        guard handsFreeEnabled else { return }
+        guard handsFreeEnabled else {
+            liveTranscript = text
+            return
+        }
 
         // Initial/follow-up timeouts are no-speech timers. Once the user has
         // begun talking, AudioCoordinator's silence endpoint owns completion.
         conversationTimerTask?.cancel()
         conversationTimerTask = nil
+
+        if let speechEpoch = bargeInNarrationEpoch,
+           audio.isSpeaking,
+           var gate = bargeInGate {
+            let decision = gate.observe(
+                transcript: text,
+                speechEpoch: speechEpoch,
+                at: ProcessInfo.processInfo.systemUptime
+            )
+            bargeInGate = gate
+
+            switch decision {
+            case .keepObserving, .ignoreEcho:
+                // Passive hypotheses are quarantined until the echo gate
+                // confirms human speech. They must never reach Codex.
+                return
+
+            case let .commitHumanSpeech(committedText):
+                commitPassiveBargeIn(
+                    transcript: text,
+                    committedText: committedText,
+                    speechEpoch: speechEpoch
+                )
+                return
+            }
+        }
+
+        liveTranscript = text
         currentCaptureHasPartial = true
+
         guard !currentCaptureIntentHandled,
               let intent = strictVoiceIntent(in: text)
         else { return }
@@ -583,6 +679,37 @@ final class AppModel: ObservableObject {
     }
 
     private func handleHandsFreeFinalTranscript(_ text: String) {
+        if let speechEpoch = bargeInNarrationEpoch,
+           var gate = bargeInGate {
+            let exactLocalIntent = strictVoiceIntent(in: text)
+            let decision = gate.finalize(
+                transcript: text,
+                speechEpoch: speechEpoch,
+                allowingExactLocalCommand: exactLocalIntent != nil
+            )
+            bargeInGate = gate
+            if case let .commitHumanSpeech(committedText) = decision {
+                commitPassiveBargeIn(
+                    transcript: text,
+                    committedText: committedText,
+                    speechEpoch: speechEpoch
+                )
+                return
+            }
+
+            // Recognition finalized before two sustained non-echo hypotheses
+            // passed the gate. Exact local controls get one final-result
+            // opportunity above; everything else remains quarantined.
+            resetPassiveBargeInMonitor()
+            currentCaptureHasPartial = false
+            currentCaptureIntentHandled = false
+            activeListeningEpoch = nil
+            activeListeningPurpose = nil
+            liveTranscript = ""
+            prompt = ""
+            return
+        }
+
         let intentWasHandledFromPartial = currentCaptureIntentHandled
         currentCaptureHasPartial = false
         currentCaptureIntentHandled = false
@@ -601,6 +728,27 @@ final class AppModel: ObservableObject {
             deferredNarration = nil
         }
         flushDeferredNarrationAfterCapture()
+    }
+
+    private func commitPassiveBargeIn(
+        transcript: String,
+        committedText: String,
+        speechEpoch: UInt64
+    ) {
+        resetPassiveBargeInMonitor()
+        liveTranscript = transcript
+        currentCaptureHasPartial = true
+        conversationSpeechEpoch = nil
+        statusText = "I heard you. Listening to the interruption…"
+        reduceConversation(.bargeInCommitted(speechEpoch: speechEpoch))
+
+        if let intent = strictVoiceIntent(in: committedText) {
+            currentCaptureIntentHandled = true
+            prompt = ""
+            reduceConversation(
+                .userIntent(intent, turnAvailability: turnAvailability)
+            )
+        }
     }
 
     private func strictVoiceIntent(in text: String) -> ConversationUserIntent? {
@@ -751,7 +899,11 @@ final class AppModel: ObservableObject {
 
     func togglePushToTalk() {
         if handsFreeEnabled {
-            toggleHandsFreeSession()
+            if audio.isSpeaking {
+                activateHandsFree()
+            } else {
+                toggleHandsFreeSession()
+            }
             return
         }
         if audio.isListening || wantsPushToTalk {
@@ -775,6 +927,15 @@ final class AppModel: ObservableObject {
         _ effects: [ConversationSessionEffect],
         narration: VoiceTraceEntry?
     ) {
+        let containsNarration = effects.contains { effect in
+            if case .speakNarration = effect { return true }
+            return false
+        }
+        let mayPreserveRecognitionForBargeIn = containsNarration
+            && passiveBargeInEnabled
+            && audio.canPreserveRecognitionDuringNaturalSpeech
+        var preservedRecognitionForBargeIn = false
+
         for effect in effects {
             switch effect {
             case .cancelSessionTimer:
@@ -782,10 +943,15 @@ final class AppModel: ObservableObject {
                 conversationTimerTask = nil
 
             case .cancelRecognition:
+                if mayPreserveRecognitionForBargeIn {
+                    preservedRecognitionForBargeIn = true
+                    continue
+                }
                 conversationListeningTask?.cancel()
                 conversationListeningTask = nil
                 activeListeningEpoch = nil
                 activeListeningPurpose = nil
+                resetPassiveBargeInMonitor()
                 audio.cancelRecognition()
 
             case .stopSpeech:
@@ -798,6 +964,10 @@ final class AppModel: ObservableObject {
             case let .beginListening(purpose, epoch):
                 beginHandsFreeListening(purpose: purpose, epoch: epoch)
 
+            case let .adoptExistingListening(purpose, epoch):
+                activeListeningEpoch = epoch
+                activeListeningPurpose = purpose
+
             case let .scheduleListeningTimeout(purpose, epoch):
                 scheduleListeningTimeout(purpose: purpose, epoch: epoch)
 
@@ -806,7 +976,11 @@ final class AppModel: ObservableObject {
 
             case let .speakNarration(epoch):
                 if let narration {
-                    recordAndSpeak(narration, epoch: epoch)
+                    recordAndSpeak(
+                        narration,
+                        epoch: epoch,
+                        allowingPassiveBargeIn: preservedRecognitionForBargeIn
+                    )
                 }
 
             case .dropNarration:
@@ -1201,12 +1375,42 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func recordAndSpeak(_ entry: VoiceTraceEntry, epoch: UInt64) {
+    private func recordAndSpeak(
+        _ entry: VoiceTraceEntry,
+        epoch: UInt64,
+        allowingPassiveBargeIn: Bool
+    ) {
         recordTrace(entry)
-        // Set the new epoch after speak(). Replacing an older utterance emits
-        // its synchronous cancellation callback, which must stay stale.
-        audio.speak(entry.spokenText)
+        // Apple recognition hypotheses are cumulative. If one utterance is
+        // replacing another, preserving its request would mix old spoken echo
+        // into the new gate's reference. Make that rare handoff half-duplex;
+        // normal completion opens a clean listener for the new reply.
+        let isReplacingActiveSpeech = audio.isSpeaking
+        resetPassiveBargeInMonitor()
+        let passiveMonitoringIsUseful = allowingPassiveBargeIn
+            && !isReplacingActiveSpeech
+            && BargeInGate.supportsPassiveMonitoring(
+                spokenReference: entry.spokenText
+            )
+        let preservedRecognition = audio.speak(
+            entry.spokenText,
+            allowingPassiveBargeIn: passiveMonitoringIsUseful
+        )
+        if preservedRecognition {
+            bargeInGate = BargeInGate(
+                spokenReference: entry.spokenText,
+                speechEpoch: epoch
+            )
+            bargeInNarrationEpoch = epoch
+        } else {
+            resetPassiveBargeInMonitor()
+        }
         conversationSpeechEpoch = epoch
+    }
+
+    private func resetPassiveBargeInMonitor() {
+        bargeInGate = nil
+        bargeInNarrationEpoch = nil
     }
 
     private func recordTrace(_ entry: VoiceTraceEntry) {

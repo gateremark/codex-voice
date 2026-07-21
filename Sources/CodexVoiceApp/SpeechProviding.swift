@@ -33,6 +33,7 @@ public enum SpeechLayerError: LocalizedError, Sendable, Equatable {
     case onDeviceRecognitionUnavailable(localeIdentifier: String)
     case audioInputUnavailable
     case audioEngineStartFailed(description: String)
+    case audioConfigurationChanged
     case recognitionFailed(description: String)
     case synthesisFailed(description: String)
     case noSpeechDetected
@@ -51,6 +52,8 @@ public enum SpeechLayerError: LocalizedError, Sendable, Equatable {
             return "No usable microphone input format is available."
         case let .audioEngineStartFailed(description):
             return "The microphone audio engine could not start: \(description)"
+        case .audioConfigurationChanged:
+            return "The audio input or output device changed. Voice capture is restarting."
         case let .recognitionFailed(description):
             return "Speech recognition failed: \(description)"
         case let .synthesisFailed(description):
@@ -67,10 +70,18 @@ public enum SpeechOutputEvent: Sendable, Equatable {
     case appleFallback(reason: String)
 }
 
-/// The app-facing surface for the half-duplex Apple speech implementation.
+public enum VoiceProcessingState: Sendable, Equatable {
+    case disabled
+    case preparing
+    case ready
+    case unavailable(String)
+}
+
+/// The app-facing surface for speech capture and output.
 ///
 /// All callbacks are delivered on the main actor. A push-to-talk start cancels
-/// current synthesized speech, and synthesized speech cancels current capture.
+/// current synthesized speech. Passive barge-in is available only when Apple
+/// voice processing is active and streamed output traverses the same engine.
 @MainActor
 public protocol SpeechProviding: AnyObject {
     var isListening: Bool { get }
@@ -83,6 +94,7 @@ public protocol SpeechProviding: AnyObject {
     var onSpeakingChanged: ((Bool) -> Void)? { get set }
     var onError: ((SpeechLayerError) -> Void)? { get set }
     var onSpeechOutputEvent: ((SpeechOutputEvent) -> Void)? { get set }
+    var onVoiceProcessingStateChanged: ((VoiceProcessingState) -> Void)? { get set }
 
     var authorization: SpeechAuthorization { get }
     var strictOnDeviceRecognitionAvailable: Bool { get }
