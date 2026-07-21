@@ -22,7 +22,13 @@ public struct NarrationPolicy: Sendable {
     ) -> NarrationDecision? {
         switch event.method {
         case "turn/started":
-            return progress("I've started working on that.")
+            // `turn/started` is useful execution state, but it carries no
+            // semantic information worth speaking. A fixed acknowledgement
+            // on every turn makes greetings and quick questions feel robotic
+            // and can delay the actual answer. The UI still reflects the
+            // working state; speech begins only when Codex has meaningful
+            // progress or a final response.
+            return nil
 
         case "item/started":
             return narrationForStartedItem(event.params["item"])

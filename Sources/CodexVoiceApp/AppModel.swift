@@ -943,8 +943,11 @@ final class AppModel: ObservableObject {
 
     private func speak(_ entry: VoiceTraceEntry) {
         let now = Date()
-        let isTerminal = entry.dialoguePhase == .finalResponse
-        guard isTerminal || (now.timeIntervalSince(lastNarrationAt) >= 1.5 && !audio.isSpeaking) else {
+        let isHighPriority = entry.dialoguePhase == .approval
+            || entry.dialoguePhase == .finalResponse
+        guard isHighPriority
+            || (now.timeIntervalSince(lastNarrationAt) >= 1.5 && !audio.isSpeaking)
+        else {
             return
         }
         lastNarrationAt = now

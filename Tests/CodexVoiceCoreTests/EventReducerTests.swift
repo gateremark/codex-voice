@@ -19,10 +19,8 @@ final class EventReducerTests: XCTestCase {
 
         let startTrace = reducer.reduce(started)
         XCTAssertEqual(reducer.state.agentPhase, .working)
-        XCTAssertEqual(reducer.state.dialoguePhase, .progress)
-        XCTAssertEqual(startTrace.first?.sourceEventID, started.id)
-        XCTAssertEqual(startTrace.first?.sourceMethod, "turn/started")
-        XCTAssertEqual(startTrace.first?.spokenText, "I've started working on that.")
+        XCTAssertEqual(reducer.state.dialoguePhase, .silent)
+        XCTAssertTrue(startTrace.isEmpty)
 
         let approvalID = RPCID.integer(42)
         let approval = event(
