@@ -21,6 +21,32 @@ final class AppModel: ObservableObject {
         }
     }
 
+    enum NaturalVoicePhase: Equatable {
+        case apple
+        case needsCredential
+        case ready
+        case streaming
+        case fallback(String)
+        case failed(String)
+
+        var label: String {
+            switch self {
+            case .apple:
+                return "Apple on-device voice is active."
+            case .needsCredential:
+                return "Add an OpenAI API key to enable natural voice."
+            case .ready:
+                return "OpenAI natural voice is ready."
+            case .streaming:
+                return "Streaming OpenAI natural voice…"
+            case let .fallback(reason):
+                return "Apple fallback was used: \(reason)"
+            case let .failed(reason):
+                return "Natural voice failed: \(reason)"
+            }
+        }
+    }
+
     struct TraceRow: Identifiable, Equatable {
         let id = UUID()
         let timestamp: Date
@@ -73,6 +99,12 @@ final class AppModel: ObservableObject {
     @Published var hotKeyStatus = "⌃⌥Space push-to-talk"
     @Published var handsFreeEnabled = false
     @Published private(set) var conversationPhase: ConversationPhase = .dormant
+    @Published var isVoiceSettingsPresented = false
+    @Published private(set) var speechOutputProvider: SpeechOutputProvider = .apple
+    @Published private(set) var openAIVoice: OpenAIVoice = .marin
+    @Published private(set) var hasOpenAIAPIKey = false
+    @Published private(set) var naturalVoicePhase: NaturalVoicePhase = .apple
+    @Published private(set) var isTestingVoice = false
 
     let audio = AudioCoordinator()
 
@@ -99,6 +131,10 @@ final class AppModel: ObservableObject {
     private var queuedStartTurnUtterance: String?
     private var interruptWhenTurnStarts = false
     private var interruptedTurnIDs: Set<String> = []
+    private let credentialStore = KeychainCredentialStore()
+
+    private static let speechOutputProviderDefaultsKey = "speechOutputProvider"
+    private static let openAIVoiceDefaultsKey = "openAIVoice"
 
     var conversationStatusLabel: String {
         guard handsFreeEnabled else { return "Push-to-talk" }
@@ -120,6 +156,17 @@ final class AppModel: ObservableObject {
 
     var isHandsFreeAwake: Bool {
         handsFreeEnabled && conversationPhase != .dormant
+    }
+
+    var isVoiceConfigurationLocked: Bool {
+        isWorking || isListening || isSpeaking || isHandsFreeAwake
+    }
+
+    var canTestNaturalVoice: Bool {
+        speechOutputProvider == .openAI
+            && hasOpenAIAPIKey
+            && !isVoiceConfigurationLocked
+            && !isTestingVoice
     }
 
     init() {
@@ -147,6 +194,9 @@ final class AppModel: ObservableObject {
         audio.onSpeakingChanged = { [weak self] speaking in
             guard let self else { return }
             self.isSpeaking = speaking
+            if !speaking {
+                self.isTestingVoice = false
+            }
             if !speaking,
                self.handsFreeEnabled,
                let epoch = self.conversationSpeechEpoch {
@@ -157,12 +207,29 @@ final class AppModel: ObservableObject {
         audio.onError = { [weak self] error in
             guard let self else { return }
             self.statusText = error.localizedDescription
+            if case let .synthesisFailed(description) = error {
+                self.naturalVoicePhase = .failed(description)
+                self.isTestingVoice = false
+            }
             if self.handsFreeEnabled,
                case .listening = self.conversationPhase,
                let epoch = self.activeListeningEpoch {
                 self.reduceConversation(.listeningTimedOut(epoch: epoch))
             }
         }
+        audio.onSpeechOutputEvent = { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .openAIRequested:
+                self.naturalVoicePhase = .streaming
+            case .openAICompleted:
+                self.naturalVoicePhase = .ready
+            case let .appleFallback(reason):
+                self.naturalVoicePhase = .fallback(reason)
+            }
+        }
+
+        loadSpeechOutputConfiguration()
     }
 
     func prepare() {
@@ -194,6 +261,142 @@ final class AppModel: ObservableObject {
         workspacePath = url.path
         UserDefaults.standard.set(url.path, forKey: "workspacePath")
         disconnectForWorkspaceChange()
+    }
+
+    func showVoiceSettings() {
+        isVoiceSettingsPresented = true
+    }
+
+    func setSpeechOutputProvider(_ provider: SpeechOutputProvider) {
+        guard !isVoiceConfigurationLocked else {
+            naturalVoicePhase = .failed(
+                "Finish the active voice session before changing providers."
+            )
+            return
+        }
+        speechOutputProvider = provider
+        UserDefaults.standard.set(
+            provider.rawValue,
+            forKey: Self.speechOutputProviderDefaultsKey
+        )
+        applySpeechOutputConfiguration()
+    }
+
+    func setOpenAIVoice(_ voice: OpenAIVoice) {
+        guard !isVoiceConfigurationLocked else {
+            naturalVoicePhase = .failed(
+                "Finish the active voice session before changing voices."
+            )
+            return
+        }
+        openAIVoice = voice
+        UserDefaults.standard.set(
+            voice.rawValue,
+            forKey: Self.openAIVoiceDefaultsKey
+        )
+        applySpeechOutputConfiguration()
+    }
+
+    @discardableResult
+    func saveOpenAIAPIKey(_ value: String) -> Bool {
+        guard !isVoiceConfigurationLocked else {
+            naturalVoicePhase = .failed(
+                "Finish the active voice session before updating credentials."
+            )
+            return false
+        }
+        do {
+            try credentialStore.saveOpenAIAPIKey(value)
+            hasOpenAIAPIKey = true
+            speechOutputProvider = .openAI
+            UserDefaults.standard.set(
+                SpeechOutputProvider.openAI.rawValue,
+                forKey: Self.speechOutputProviderDefaultsKey
+            )
+            applySpeechOutputConfiguration()
+            naturalVoicePhase = .ready
+            return true
+        } catch {
+            naturalVoicePhase = .failed(error.localizedDescription)
+            return false
+        }
+    }
+
+    func forgetOpenAIAPIKey() {
+        guard !isVoiceConfigurationLocked else {
+            naturalVoicePhase = .failed(
+                "Finish the active voice session before removing credentials."
+            )
+            return
+        }
+        do {
+            try credentialStore.deleteOpenAIAPIKey()
+            hasOpenAIAPIKey = false
+            applySpeechOutputConfiguration()
+        } catch {
+            naturalVoicePhase = .failed(error.localizedDescription)
+        }
+    }
+
+    func testNaturalVoice() {
+        guard canTestNaturalVoice else {
+            if speechOutputProvider != .openAI || !hasOpenAIAPIKey {
+                naturalVoicePhase = .needsCredential
+            } else {
+                naturalVoicePhase = .failed(
+                    "Put Hands-free to sleep and finish the active task before testing."
+                )
+            }
+            return
+        }
+
+        isTestingVoice = true
+        audio.speak(
+            "Hi Mark. Natural voice is ready, and Codex remains in control of every task."
+        )
+    }
+
+    private func loadSpeechOutputConfiguration() {
+        if let rawProvider = UserDefaults.standard.string(
+            forKey: Self.speechOutputProviderDefaultsKey
+        ), let provider = SpeechOutputProvider(rawValue: rawProvider) {
+            speechOutputProvider = provider
+        }
+        if let rawVoice = UserDefaults.standard.string(
+            forKey: Self.openAIVoiceDefaultsKey
+        ), let voice = OpenAIVoice(rawValue: rawVoice) {
+            openAIVoice = voice
+        }
+        applySpeechOutputConfiguration()
+    }
+
+    private func applySpeechOutputConfiguration() {
+        do {
+            let apiKey = try credentialStore.loadOpenAIAPIKey()
+            hasOpenAIAPIKey = apiKey != nil
+            audio.configureSpeechOutput(
+                provider: speechOutputProvider,
+                apiKey: apiKey,
+                voice: openAIVoice
+            )
+
+            switch speechOutputProvider {
+            case .apple:
+                naturalVoicePhase = .apple
+            case .openAI where apiKey == nil:
+                naturalVoicePhase = .needsCredential
+            case .openAI:
+                naturalVoicePhase = .ready
+            }
+        } catch {
+            hasOpenAIAPIKey = false
+            audio.configureSpeechOutput(
+                provider: .apple,
+                apiKey: nil,
+                voice: openAIVoice
+            )
+            naturalVoicePhase = .failed(error.localizedDescription)
+        }
     }
 
     func connect() {

@@ -35,3 +35,33 @@ prove all of the following:
 8. Voice cannot approve a command, file change, credential, or connector
    action; approvals remain bound to visible controls and exact request IDs.
 
+## Natural-voice acceptance gate
+
+Implemented and verified without a credential:
+
+- Speech requests serialize only documented fields; credentials exist only in
+  the `Authorization` header and encrypted macOS Keychain storage.
+- PCM is treated as 24 kHz mono signed 16-bit little-endian data and remains
+  lossless across arbitrary network chunk boundaries, including one-byte
+  chunks.
+- HTTP completion is distinct from playback completion; speech ends only after
+  every scheduled buffer reports `.dataPlayedBack`.
+- Local cancellation invalidates the speech generation before stopping the
+  player, so stale network and playback callbacks cannot revive old audio.
+- Apple speech fallback is allowed before any cloud audio starts, but never
+  replays a message after partial cloud playback.
+- Explicit JSON and text responses are rejected before they can be interpreted
+  as PCM, and a drain watchdog prevents a missing playback callback from
+  permanently blocking Hands-free.
+
+Manual credentialed checks still required on the demo Mac:
+
+1. Save a project API key through Voice Settings and confirm it is present
+   after relaunch without appearing in preferences, traces, or logs.
+2. Test `Marin`, hear intelligible speech, and observe the status progress from
+   streaming to ready.
+3. Start a longer answer and interrupt it locally; no stale audio may resume.
+4. Complete a normal hands-free turn; the follow-up microphone must reopen
+   only after streamed playback and the echo cooldown finish.
+5. Temporarily use an invalid key and verify Apple fallback begins before any
+   cloud audio, without speaking the answer twice.

@@ -28,6 +28,9 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .task { model.prepare() }
+        .sheet(isPresented: $model.isVoiceSettingsPresented) {
+            VoiceSettingsView(model: model)
+        }
     }
 
     private var header: some View {
@@ -53,6 +56,15 @@ struct ContentView: View {
             Spacer()
 
             connectionBadge
+
+            Button {
+                model.showVoiceSettings()
+            } label: {
+                Image(systemName: "waveform.and.person.filled")
+                    .frame(width: 18, height: 18)
+            }
+            .buttonStyle(.bordered)
+            .help("Voice settings")
 
             Button {
                 model.chooseWorkspace()

@@ -1,4 +1,5 @@
 import AVFoundation
+import CodexVoiceCore
 import Foundation
 import Speech
 
@@ -18,6 +19,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     public var onListeningChanged: ((Bool) -> Void)?
     public var onSpeakingChanged: ((Bool) -> Void)?
     public var onError: ((SpeechLayerError) -> Void)?
+    public var onSpeechOutputEvent: ((SpeechOutputEvent) -> Void)?
 
     public private(set) var isListening = false
     public private(set) var isSpeaking = false
@@ -25,6 +27,8 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     private let audioEngine: AVAudioEngine
     private let speechRecognizer: SFSpeechRecognizer?
     private let speechSynthesizer: AVSpeechSynthesizer
+    private let streamingPlayer: AVAudioPlayerNode
+    private let streamingFormat: AVAudioFormat
 
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
@@ -35,6 +39,17 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     private var silenceEndpointTask: Task<Void, Never>?
     private var finalizationFallbackTask: Task<Void, Never>?
     private var currentUtteranceID: ObjectIdentifier?
+    private var speechOutputProvider: SpeechOutputProvider = .apple
+    private var openAISpeechTransport: OpenAISpeechTransport?
+    private var openAIVoice: OpenAIVoice = .marin
+    private var streamingSpeechTask: Task<Void, Never>?
+    private var cloudDrainWatchdogTask: Task<Void, Never>?
+    private var speechGeneration: UInt64 = 0
+    private var pcmAssembler = PCM16LEAssembler()
+    private var scheduledPCMBufferCount = 0
+    private var cloudStreamFinished = false
+    private var cloudStreamFailed = false
+    private var cloudAudioStarted = false
 
     private let silenceEndpointNanoseconds: UInt64 = 1_600_000_000
     private let finalizationFallbackNanoseconds: UInt64 = 1_200_000_000
@@ -50,8 +65,21 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             locale: Locale(identifier: localeIdentifier)
         )
         self.speechSynthesizer = AVSpeechSynthesizer()
+        self.streamingPlayer = AVAudioPlayerNode()
+        self.streamingFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 24_000,
+            channels: 1,
+            interleaved: false
+        )!
         super.init()
         speechSynthesizer.delegate = self
+        audioEngine.attach(streamingPlayer)
+        audioEngine.connect(
+            streamingPlayer,
+            to: audioEngine.mainMixerNode,
+            format: streamingFormat
+        )
     }
 
     public var authorization: SpeechAuthorization {
@@ -190,6 +218,23 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         invalidateRecognitionSession(cancelTask: true)
     }
 
+    public func configureSpeechOutput(
+        provider: SpeechOutputProvider,
+        apiKey: String?,
+        voice: OpenAIVoice
+    ) {
+        if isSpeaking {
+            stopSpeaking()
+        }
+        speechOutputProvider = provider
+        openAIVoice = voice
+        if let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            openAISpeechTransport = OpenAISpeechTransport(apiKey: apiKey)
+        } else {
+            openAISpeechTransport = nil
+        }
+    }
+
     public func speak(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -197,6 +242,22 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         cancelRecognition()
         stopSpeaking()
 
+        if speechOutputProvider == .openAI, let openAISpeechTransport {
+            speakWithOpenAI(
+                text,
+                transport: openAISpeechTransport,
+                generation: speechGeneration
+            )
+            return
+        }
+
+        if speechOutputProvider == .openAI {
+            onSpeechOutputEvent?(.appleFallback(reason: "No OpenAI API key is configured."))
+        }
+        speakWithApple(text)
+    }
+
+    private func speakWithApple(_ text: String) {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: localeIdentifier)
         utterance.rate = speechRate
@@ -206,11 +267,227 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     }
 
     public func stopSpeaking() {
+        speechGeneration &+= 1
+        streamingSpeechTask?.cancel()
+        streamingSpeechTask = nil
+        streamingPlayer.stop()
+        resetStreamingState()
+        if audioEngine.isRunning, !isListening {
+            audioEngine.stop()
+        }
+
         currentUtteranceID = nil
         if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
             _ = speechSynthesizer.stopSpeaking(at: .immediate)
         }
         setSpeaking(false)
+    }
+
+    private func speakWithOpenAI(
+        _ text: String,
+        transport: OpenAISpeechTransport,
+        generation: UInt64
+    ) {
+        resetStreamingState()
+        setSpeaking(true)
+        onSpeechOutputEvent?(.openAIRequested)
+
+        let voice = openAIVoice
+        streamingSpeechTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                for segment in SpeechTextChunker.chunks(text) {
+                    try Task.checkCancellation()
+                    let request = OpenAISpeechRequest(input: segment, voice: voice)
+                    let stream = try transport.stream(request: request)
+                    for try await data in stream {
+                        try Task.checkCancellation()
+                        try enqueuePCM(data, generation: generation)
+                    }
+                }
+                try finishCloudStream(generation: generation)
+            } catch is CancellationError {
+                // Local Stop or a replacement utterance already invalidated
+                // this generation and updated speaking state synchronously.
+            } catch {
+                handleCloudFailure(error, text: text, generation: generation)
+            }
+        }
+    }
+
+    private func enqueuePCM(_ data: Data, generation: UInt64) throws {
+        guard generation == speechGeneration, !data.isEmpty else { return }
+        for audioData in pcmAssembler.append(data) {
+            try schedulePCMBuffer(audioData, generation: generation)
+        }
+    }
+
+    private func schedulePCMBuffer(
+        _ audioData: Data,
+        generation: UInt64
+    ) throws {
+        guard generation == speechGeneration, !audioData.isEmpty else { return }
+        let frameCount = AVAudioFrameCount(audioData.count / 2)
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: streamingFormat,
+            frameCapacity: frameCount
+        ), let destination = buffer.int16ChannelData?.pointee else {
+            throw SpeechLayerError.synthesisFailed(
+                description: "The streamed PCM buffer could not be created."
+            )
+        }
+
+        buffer.frameLength = frameCount
+        audioData.withUnsafeBytes { bytes in
+            if let source = bytes.baseAddress {
+                memcpy(destination, source, audioData.count)
+            }
+        }
+
+        if !audioEngine.isRunning {
+            audioEngine.prepare()
+            do {
+                try audioEngine.start()
+            } catch {
+                throw SpeechLayerError.synthesisFailed(
+                    description: "The natural-voice audio engine could not start: \(error.localizedDescription)"
+                )
+            }
+        }
+
+        scheduledPCMBufferCount += 1
+        cloudAudioStarted = true
+        streamingPlayer.scheduleBuffer(
+            buffer,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.didPlayPCMBuffer(generation: generation)
+            }
+        }
+        if !streamingPlayer.isPlaying {
+            streamingPlayer.play()
+        }
+    }
+
+    private func finishCloudStream(generation: UInt64) throws {
+        guard generation == speechGeneration else { return }
+        try flushPendingPCM(generation: generation)
+        streamingSpeechTask = nil
+        cloudStreamFinished = true
+        scheduleCloudDrainWatchdog(generation: generation)
+        finishCloudSpeechIfDrained(generation: generation)
+    }
+
+    private func flushPendingPCM(generation: UInt64) throws {
+        if let finalBuffer = try pcmAssembler.finish() {
+            try schedulePCMBuffer(finalBuffer, generation: generation)
+        }
+    }
+
+    private func didPlayPCMBuffer(generation: UInt64) {
+        guard generation == speechGeneration else { return }
+        scheduledPCMBufferCount = max(0, scheduledPCMBufferCount - 1)
+        finishCloudSpeechIfDrained(generation: generation)
+    }
+
+    private func finishCloudSpeechIfDrained(generation: UInt64) {
+        guard generation == speechGeneration,
+              cloudStreamFinished,
+              scheduledPCMBufferCount == 0
+        else { return }
+
+        streamingPlayer.stop()
+        if audioEngine.isRunning, !isListening {
+            audioEngine.stop()
+        }
+        let completedSuccessfully = !cloudStreamFailed
+        resetStreamingState()
+        setSpeaking(false)
+        if completedSuccessfully {
+            onSpeechOutputEvent?(.openAICompleted)
+        }
+    }
+
+    private func handleCloudFailure(
+        _ error: Error,
+        text: String,
+        generation: UInt64
+    ) {
+        guard generation == speechGeneration else { return }
+        streamingSpeechTask = nil
+        cloudStreamFinished = true
+        cloudStreamFailed = true
+
+        if !cloudAudioStarted {
+            streamingPlayer.stop()
+            if audioEngine.isRunning, !isListening {
+                audioEngine.stop()
+            }
+            resetStreamingState()
+            speakWithApple(text)
+            onSpeechOutputEvent?(.appleFallback(reason: error.localizedDescription))
+            return
+        }
+
+        // Network chunks do not align with playback buffers. Once some cloud
+        // speech has already played, preserve every complete residual sample
+        // instead of clipping the final sub-80 ms tail. An incomplete final
+        // sample is discarded safely rather than interpreted as PCM.
+        do {
+            try flushPendingPCM(generation: generation)
+        } catch {
+            pcmAssembler.reset()
+        }
+
+        // Replaying the full message with Apple after any cloud audio would
+        // duplicate speech. Drain what already arrived, report the failure,
+        // and let the next turn use the configured provider again.
+        onError?(.synthesisFailed(description: error.localizedDescription))
+        scheduleCloudDrainWatchdog(generation: generation)
+        finishCloudSpeechIfDrained(generation: generation)
+    }
+
+    private func scheduleCloudDrainWatchdog(generation: UInt64) {
+        cloudDrainWatchdogTask?.cancel()
+        guard scheduledPCMBufferCount > 0 else { return }
+
+        // Each normal buffer contains 80 ms. Add two seconds for device and
+        // route latency so this is a liveness guard, not ordinary timing.
+        let expectedMilliseconds = UInt64(scheduledPCMBufferCount) * 80
+        let timeoutNanoseconds = (expectedMilliseconds + 2_000) * 1_000_000
+        cloudDrainWatchdogTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+            } catch {
+                return
+            }
+            guard let self,
+                  generation == self.speechGeneration,
+                  self.cloudStreamFinished,
+                  self.scheduledPCMBufferCount > 0
+            else { return }
+
+            self.streamingPlayer.stop()
+            if self.audioEngine.isRunning, !self.isListening {
+                self.audioEngine.stop()
+            }
+            self.resetStreamingState()
+            self.setSpeaking(false)
+            self.onError?(.synthesisFailed(
+                description: "Natural-voice playback did not finish after the audio stream ended."
+            ))
+        }
+    }
+
+    private func resetStreamingState() {
+        cloudDrainWatchdogTask?.cancel()
+        cloudDrainWatchdogTask = nil
+        pcmAssembler.reset()
+        scheduledPCMBufferCount = 0
+        cloudStreamFinished = false
+        cloudStreamFailed = false
+        cloudAudioStarted = false
     }
 
     private func handleRecognitionUpdate(

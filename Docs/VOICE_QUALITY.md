@@ -103,6 +103,13 @@ turns still expose useful verified progress.
 Exit: the same Codex answer can be switched between Apple and OpenAI output,
 stopped locally at any point, with no conversation-state regression.
 
+Implementation status (2026-07-21): the provider switch, streamed 24 kHz PCM
+playback, selectable OpenAI voices, Keychain credential boundary, pre-audio
+Apple fallback, generation-based cancellation, and playback-drain watchdog are
+implemented. Automated tests cover request encoding, text limits, voice names,
+and adversarial PCM chunk boundaries. The credentialed on-device acceptance
+matrix remains the exit gate.
+
 ### Phase C — full-duplex interruption
 
 - Enable Apple voice-processing I/O while the engine is stopped.
@@ -165,4 +172,3 @@ and proxies TTS endpoints that do not expose client secrets. Azure Functions
 plus Key Vault is the preferred deployment because Azure credits are already
 available. The broker logs only status, timing, and throttling metadata—never
 audio, transcripts, Codex text, or credentials.
-

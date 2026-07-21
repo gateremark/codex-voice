@@ -12,7 +12,9 @@ directly.
 
 - Native SwiftUI/AppKit macOS application.
 - One `AVAudioEngine` owner with strict on-device Apple speech recognition.
-- Local `AVSpeechSynthesizer` output and half-duplex barge-in.
+- Streamed OpenAI PCM speech (`gpt-4o-mini-tts`) with selectable voices.
+- Local `AVSpeechSynthesizer` fallback and half-duplex barge-in.
+- OpenAI credentials stored only in the encrypted macOS login Keychain.
 - Global hold-to-talk shortcut: Control-Option-Space.
 - Codex App Server over JSONL/stdio with the required initialization handshake.
 - Existing Codex authentication through the installed runtime.
@@ -44,7 +46,8 @@ flowchart LR
     Server --> Agent["Codex + apps/plugins/MCP"]
     Server --> Reducer["EventReducer"]
     Reducer --> Policy["NarrationPolicy"]
-    Policy --> TTS["AVSpeechSynthesizer"]
+    Policy --> TTS["Speech output\nOpenAI streamed PCM or Apple fallback"]
+    TTS --> Audio
     Policy --> Trace["Voice Trace UI"]
 ```
 
@@ -60,8 +63,13 @@ audio to text or approved narration text to audio.
   `/Applications/ChatGPT.app/Contents/Resources/codex`.
 - Microphone and Speech Recognition permission for voice input.
 
-No OpenAI API key, Google OAuth implementation, Azure resource, Node runtime,
-database, or backend is required for the local MVP.
+No OpenAI API key is required for the local Apple voice. The optional natural
+voice requires an OpenAI Platform API key with access to `gpt-4o-mini-tts`.
+Enter it only in the app's Voice Settings; it is stored in Keychain and is
+never written to preferences, source, the app bundle, or Voice Trace.
+
+No custom Google OAuth implementation, Azure resource, Node runtime, database,
+or backend is required for the local MVP.
 
 ## Build and run
 
@@ -70,6 +78,19 @@ swift test
 ./Scripts/build-app.sh debug
 open ./build/CodexVoice.app
 ```
+
+To enable the optional natural voice:
+
+1. Open Voice Settings from the waveform/person button in the header.
+2. Select **OpenAI natural voice** and choose a voice (`Marin` is the default).
+3. Paste an OpenAI Platform project API key into the secure field and choose
+   **Save and use**. Do not paste the key into a Codex prompt or terminal.
+4. Choose **Test voice**. The status card reports streaming, success, or the
+   privacy-safe reason that Apple fallback was used.
+
+For speech output, only the approved text to be spoken is sent to OpenAI. Live
+microphone transcription remains on-device in this build. The natural voice is
+AI-generated.
 
 The app validates the installed Codex version against the generated schemas.
 To test a different executable without relying on shell `PATH`:
@@ -145,8 +166,8 @@ Codex for conversation and tool authority.
 
 1. Manually exercise microphone permission, real push-to-talk, device changes,
    sleep/wake, and interruption on the target Mac.
-2. Add OpenAI streamed TTS behind a provider boundary, retaining immediate
-   Apple speech fallback.
+2. Run a credentialed latency/fallback matrix for the new OpenAI streamed TTS
+   path on speakers and headphones.
 3. Enable voice-processing I/O and verify full-duplex barge-in before adding a
    local wake provider; retain the global shortcut permanently.
 4. Pilot turn-aware STT and A/B natural voices using recorded Codex responses.

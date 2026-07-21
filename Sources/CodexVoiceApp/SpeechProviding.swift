@@ -34,6 +34,7 @@ public enum SpeechLayerError: LocalizedError, Sendable, Equatable {
     case audioInputUnavailable
     case audioEngineStartFailed(description: String)
     case recognitionFailed(description: String)
+    case synthesisFailed(description: String)
     case noSpeechDetected
 
     public var errorDescription: String? {
@@ -52,10 +53,18 @@ public enum SpeechLayerError: LocalizedError, Sendable, Equatable {
             return "The microphone audio engine could not start: \(description)"
         case let .recognitionFailed(description):
             return "Speech recognition failed: \(description)"
+        case let .synthesisFailed(description):
+            return "Speech output failed: \(description)"
         case .noSpeechDetected:
             return "No speech was detected."
         }
     }
+}
+
+public enum SpeechOutputEvent: Sendable, Equatable {
+    case openAIRequested
+    case openAICompleted
+    case appleFallback(reason: String)
 }
 
 /// The app-facing surface for the half-duplex Apple speech implementation.
@@ -73,6 +82,7 @@ public protocol SpeechProviding: AnyObject {
     var onListeningChanged: ((Bool) -> Void)? { get set }
     var onSpeakingChanged: ((Bool) -> Void)? { get set }
     var onError: ((SpeechLayerError) -> Void)? { get set }
+    var onSpeechOutputEvent: ((SpeechOutputEvent) -> Void)? { get set }
 
     var authorization: SpeechAuthorization { get }
     var strictOnDeviceRecognitionAvailable: Bool { get }
