@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+CodexVoice.app/
+Docs/Preflight/*.private.jsonl
+
