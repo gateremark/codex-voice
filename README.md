@@ -12,6 +12,8 @@ directly.
 
 - Native SwiftUI/AppKit macOS application.
 - One `AVAudioEngine` owner with strict on-device Apple speech recognition.
+- Opt-in on-device “Hey Codex” wake-phrase activation with phrase-only
+  acknowledgement and one-shot “Hey Codex, …” commands.
 - Optional locally generated focus ambience through that same audio engine;
   it is turn-gated, speech/listening-aware, and disabled by default.
 - Streamed OpenAI PCM speech (`gpt-4o-mini-tts`) with selectable voices.
@@ -87,6 +89,14 @@ swift test
 ./Scripts/build-app.sh debug
 open ./build/CodexVoice.app
 ```
+
+Enable **Hands-free**, leave Codex Voice running while the Mac is awake, then
+say “Hey Codex.” After “I’m listening,” speak the command without repeating
+the wake phrase. “Hey Codex, what workspace are we using?” also works as one
+utterance. Say “Go to sleep” to return to dormant wake monitoring. Wake and
+command transcription stay on-device; ambient nonmatches never reach Codex.
+The listener cannot run after the app quits, macOS sleeps, or the laptop lid
+is closed.
 
 To enable the optional natural voice:
 

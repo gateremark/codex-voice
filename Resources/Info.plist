@@ -27,9 +27,9 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Codex Voice uses the microphone for push-to-talk, hands-free commands, and optional interruption while it speaks.</string>
+    <string>Codex Voice uses the microphone for push-to-talk, optional on-device “Hey Codex” wake detection, hands-free commands, and interruption while it speaks.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Codex Voice uses speech recognition to turn spoken coding commands into text.</string>
+    <string>Codex Voice uses on-device speech recognition to detect the optional “Hey Codex” phrase and turn spoken coding commands into text.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

@@ -332,15 +332,15 @@ struct ContentView: View {
         HStack(spacing: 20) {
             ZStack {
                 Circle()
-                    .fill(model.isListening ? Color.cyan.opacity(0.25) : Color.white.opacity(0.06))
+                    .fill(voiceInputIsActive ? Color.cyan.opacity(0.25) : Color.white.opacity(0.06))
                     .frame(width: 76, height: 76)
                 Circle()
-                    .stroke(model.isListening ? Color.cyan : Color.white.opacity(0.12), lineWidth: 2)
-                    .frame(width: model.isListening ? 70 : 62, height: model.isListening ? 70 : 62)
-                    .animation(.easeInOut(duration: 0.22), value: model.isListening)
-                Image(systemName: model.isListening ? "waveform" : "mic.fill")
+                    .stroke(voiceInputIsActive ? Color.cyan : Color.white.opacity(0.12), lineWidth: 2)
+                    .frame(width: voiceInputIsActive ? 70 : 62, height: voiceInputIsActive ? 70 : 62)
+                    .animation(.easeInOut(duration: 0.22), value: voiceInputIsActive)
+                Image(systemName: voiceInputIsActive ? "waveform" : "mic.fill")
                     .font(.system(size: 25, weight: .semibold))
-                    .foregroundStyle(model.isListening ? .cyan : .white)
+                    .foregroundStyle(voiceInputIsActive ? .cyan : .white)
             }
 
             VStack(alignment: .leading, spacing: 5) {
@@ -352,12 +352,12 @@ struct ContentView: View {
                 Text(model.handsFreeEnabled
                      ? model.passiveBargeInEnabled
                         ? "Stays available during OpenAI speech; interrupt naturally or say “Stop.”"
-                        : "Stays available through active work; say “Stop” or “Go to sleep.”"
+                        : "Say “Hey Codex” once, then continue naturally until “Go to sleep.”"
                      : "Tap to listen; Codex sends after a short silence.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(model.handsFreeEnabled
-                     ? "No wake-word model yet: use this button or ⌃⌥Space to wake it."
+                     ? "Wake detection and transcription stay on this Mac."
                      : "Audio stays local; Codex remains the only task authority.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -392,7 +392,12 @@ struct ContentView: View {
         }
         if model.isListening { return "Listening" }
         if model.isSpeaking { return "Speaking" }
+        if model.isWakePhraseMonitoring { return "Waiting for “Hey Codex”" }
         return model.conversationStatusLabel
+    }
+
+    private var voiceInputIsActive: Bool {
+        model.isListening || model.isWakePhraseMonitoring
     }
 
     private var pttButton: some View {

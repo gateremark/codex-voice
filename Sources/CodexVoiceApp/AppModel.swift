@@ -146,6 +146,7 @@ final class AppModel: ObservableObject {
     @Published var pendingApproval: ApprovalPrompt?
     @Published var hotKeyStatus = "⌃⌥Space push-to-talk"
     @Published var handsFreeEnabled = false
+    @Published private(set) var isWakePhraseMonitoring = false
     @Published private(set) var conversationPhase: ConversationPhase = .dormant
     @Published var isVoiceSettingsPresented = false
     @Published private(set) var speechOutputProvider: SpeechOutputProvider = .apple
@@ -185,6 +186,13 @@ final class AppModel: ObservableObject {
     private var conversationSession = ConversationSessionReducer()
     private var conversationTimerTask: Task<Void, Never>?
     private var conversationListeningTask: Task<Void, Never>?
+    private var commandCaptureRecoveryTask: Task<Void, Never>?
+    private var commandCaptureFailureCount = 0
+    private var wakeMonitorStartTask: Task<Void, Never>?
+    private var wakeMonitorRestartTask: Task<Void, Never>?
+    private var wakeMonitorRenewalTask: Task<Void, Never>?
+    private var wakeMonitorFailureCount = 0
+    private var wakeAcknowledgementPending = false
     private var conversationSpeechEpoch: UInt64?
     private var activeListeningEpoch: UInt64?
     private var activeListeningPurpose: ListeningPurpose?
@@ -201,6 +209,7 @@ final class AppModel: ObservableObject {
     private static let speechOutputProviderDefaultsKey = "speechOutputProvider"
     private static let openAIVoiceDefaultsKey = "openAIVoice"
     private static let passiveBargeInDefaultsKey = "passiveBargeInEnabled"
+    private static let handsFreeEnabledDefaultsKey = "handsFreeEnabled"
     private static let workingAmbienceEnabledDefaultsKey = "workingAmbienceEnabled"
     private static let workingAmbienceGainDefaultsKey = "workingAmbienceGain"
     private static let workspaceThreadRegistryDefaultsKey = "workspaceThreadRegistry.v1"
@@ -209,7 +218,7 @@ final class AppModel: ObservableObject {
         guard handsFreeEnabled else { return "Push-to-talk" }
         switch conversationPhase {
         case .dormant:
-            return "Hands-free sleeping"
+            return isWakePhraseMonitoring ? "Waiting for “Hey Codex”" : "Wake phrase preparing"
         case .engaged:
             return "Hands-free awake"
         case let .listening(purpose):
@@ -299,6 +308,16 @@ final class AppModel: ObservableObject {
                 self.handleFinalVoiceTranscript(text)
             }
         }
+        audio.onWakePhraseResult = { [weak self] match in
+            self?.handleWakePhraseResult(match)
+        }
+        audio.onWakeMonitoringChanged = { [weak self] monitoring in
+            guard let self else { return }
+            self.isWakePhraseMonitoring = monitoring
+            if monitoring {
+                self.statusText = "Wake phrase armed. Say “Hey Codex” followed by a command."
+            }
+        }
         audio.onListeningChanged = { [weak self] listening in
             self?.isListening = listening
             if listening {
@@ -324,23 +343,48 @@ final class AppModel: ObservableObject {
                 self.conversationSpeechEpoch = nil
                 self.reduceConversation(.speechFinished(epoch: epoch))
             }
+            if !speaking, self.wakeAcknowledgementPending {
+                self.wakeAcknowledgementPending = false
+                // Natural-voice playback and command recognition share the
+                // same AVAudioEngine. Give the output graph a brief, explicit
+                // cooldown before installing the microphone tap; otherwise
+                // some routes publish a configuration change immediately
+                // after "I'm listening" and tear down the new capture.
+                self.activateHandsFree(requiresEchoCooldown: true)
+                return
+            }
+            if !speaking, self.handsFreeEnabled {
+                self.resumeWakePhraseMonitoring()
+            }
         }
         audio.onError = { [weak self] error in
             guard let self else { return }
+            if self.handsFreeEnabled,
+               !self.audio.isListening,
+               self.canPhysicallyMonitorWakePhrase,
+               Self.isRecoverableWakeMonitorError(error) {
+                self.statusText = "Wake phrase listener is restarting…"
+                self.scheduleWakePhraseRecovery()
+                return
+            }
             self.statusText = error.localizedDescription
             switch error {
             case .audioConfigurationChanged, .recognitionFailed:
                 if self.handsFreeEnabled,
                    case .listening = self.conversationPhase,
                    let epoch = self.activeListeningEpoch {
-                    self.reduceConversation(.audioCaptureInterrupted(epoch: epoch))
+                    self.scheduleCommandCaptureRecovery(epoch: epoch)
                 }
                 return
             case .noSpeechDetected:
                 if self.handsFreeEnabled,
                    case .listening = self.conversationPhase,
                    let epoch = self.activeListeningEpoch {
-                    self.reduceConversation(.listeningTimedOut(epoch: epoch))
+                    // An empty Apple Speech final is a capture-level event,
+                    // not proof that the user's full command window expired.
+                    // The actual 60-second timer is the only source of the
+                    // listeningTimedOut event.
+                    self.scheduleCommandCaptureRecovery(epoch: epoch)
                 }
                 return
             default:
@@ -368,6 +412,7 @@ final class AppModel: ObservableObject {
 
         loadSpeechOutputConfiguration()
         loadWorkingAmbienceConfiguration()
+        loadHandsFreeConfiguration()
         resetActivityForWorkspace()
     }
 
@@ -384,6 +429,11 @@ final class AppModel: ObservableObject {
             try hotKey.register()
         } catch {
             hotKeyStatus = "Global shortcut unavailable; use the on-screen button."
+        }
+
+        if handsFreeEnabled {
+            hotKeyStatus = "Say “Hey Codex” or press ⌃⌥Space"
+            resumeWakePhraseMonitoring()
         }
     }
 
@@ -610,6 +660,17 @@ final class AppModel: ObservableObject {
         )
         applySpeechOutputConfiguration()
         audio.configurePassiveBargeIn(enabled: passiveBargeInEnabled)
+    }
+
+    private func loadHandsFreeConfiguration() {
+        handsFreeEnabled = UserDefaults.standard.bool(
+            forKey: Self.handsFreeEnabledDefaultsKey
+        )
+        guard handsFreeEnabled else { return }
+
+        conversationSession = ConversationSessionReducer()
+        conversationPhase = .dormant
+        hotKeyStatus = "Say “Hey Codex” or press ⌃⌥Space"
     }
 
     private func loadWorkingAmbienceConfiguration() {
@@ -841,6 +902,9 @@ final class AppModel: ObservableObject {
         // begun talking, AudioCoordinator's silence endpoint owns completion.
         conversationTimerTask?.cancel()
         conversationTimerTask = nil
+        commandCaptureRecoveryTask?.cancel()
+        commandCaptureRecoveryTask = nil
+        commandCaptureFailureCount = 0
 
         if let speechEpoch = bargeInNarrationEpoch,
            audio.isSpeaking,
@@ -912,6 +976,19 @@ final class AppModel: ObservableObject {
             return
         }
 
+        var routedText = text
+        if let wakeMatch = WakePhraseMatcher.match(text) {
+            guard let command = wakeMatch.command, !command.isEmpty else {
+                currentCaptureHasPartial = false
+                currentCaptureIntentHandled = false
+                prompt = ""
+                acknowledgeWakePhrase()
+                return
+            }
+            routedText = command
+            liveTranscript = command
+        }
+
         let intentWasHandledFromPartial = currentCaptureIntentHandled
         currentCaptureHasPartial = false
         currentCaptureIntentHandled = false
@@ -920,7 +997,7 @@ final class AppModel: ObservableObject {
         prompt = ""
 
         if !intentWasHandledFromPartial {
-            let intent = strictVoiceIntent(in: text) ?? .utterance(text)
+            let intent = strictVoiceIntent(in: routedText) ?? .utterance(routedText)
             reduceConversation(.userIntent(intent, turnAvailability: turnAvailability))
         }
         // A terminal response deferred behind this capture is now obsolete:
@@ -1013,6 +1090,8 @@ final class AppModel: ObservableObject {
 
         if enabled {
             handsFreeEnabled = true
+            UserDefaults.standard.set(true, forKey: Self.handsFreeEnabledDefaultsKey)
+            wakeMonitorFailureCount = 0
             wantsPushToTalk = false
             isStartingListening = false
             conversationSession = ConversationSessionReducer()
@@ -1029,11 +1108,14 @@ final class AppModel: ObservableObject {
                 currentAgentPhase = eventReducer.state.agentPhase
             }
             reduceConversation(.agentPhaseChanged(currentAgentPhase))
-            hotKeyStatus = "⌃⌥Space wakes Hands-free (no wake word yet)"
-            activateHandsFree()
+            hotKeyStatus = "Say “Hey Codex” or press ⌃⌥Space"
+            resumeWakePhraseMonitoring()
         } else {
+            wakeAcknowledgementPending = false
             reduceConversation(.userIntent(.sleep, turnAvailability: turnAvailability))
             handsFreeEnabled = false
+            UserDefaults.standard.set(false, forKey: Self.handsFreeEnabledDefaultsKey)
+            suspendWakePhraseMonitoring()
             deferredNarration = nil
             queuedStartTurnUtterance = nil
             interruptWhenTurnStarts = false
@@ -1055,10 +1137,160 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func activateHandsFree() {
+    private func activateHandsFree(requiresEchoCooldown: Bool = false) {
         guard handsFreeEnabled else { return }
-        reduceConversation(.activate(requiresEchoCooldown: audio.isSpeaking))
+        wakeAcknowledgementPending = false
+        commandCaptureRecoveryTask?.cancel()
+        commandCaptureRecoveryTask = nil
+        commandCaptureFailureCount = 0
+        suspendWakePhraseMonitoring()
+        reduceConversation(.activate(
+            requiresEchoCooldown: requiresEchoCooldown || audio.isSpeaking
+        ))
         statusText = "Hands-free is awake. Say a command, Stop, or Go to sleep."
+    }
+
+    private func acknowledgeWakePhrase() {
+        guard handsFreeEnabled else { return }
+        suspendWakePhraseMonitoring()
+        conversationTimerTask?.cancel()
+        conversationTimerTask = nil
+        wakeAcknowledgementPending = true
+        statusText = "Wake phrase heard. I’m listening…"
+        audio.speak("I’m listening.")
+    }
+
+    private var canPhysicallyMonitorWakePhrase: Bool {
+        prepared
+            && handsFreeEnabled
+            && conversationPhase == .dormant
+            && !isSpeaking
+            && !audio.isListening
+    }
+
+    private func resumeWakePhraseMonitoring() {
+        guard canPhysicallyMonitorWakePhrase,
+              !audio.isWakeMonitoring,
+              wakeMonitorStartTask == nil,
+              wakeMonitorRestartTask == nil
+        else { return }
+
+        wakeMonitorStartTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.wakeMonitorStartTask = nil }
+
+            let authorization = await self.audio.requestAuthorization()
+            guard !Task.isCancelled, self.canPhysicallyMonitorWakePhrase else { return }
+            guard authorization.isAuthorized else {
+                self.statusText = "Enable Microphone and Speech Recognition once to use “Hey Codex.”"
+                return
+            }
+
+            do {
+                try self.audio.startWakePhraseMonitoring()
+                self.scheduleWakePhraseRenewal()
+            } catch {
+                self.statusText = "“Hey Codex” is unavailable: \(error.localizedDescription)"
+                self.scheduleWakePhraseRecovery()
+            }
+        }
+    }
+
+    private func suspendWakePhraseMonitoring() {
+        wakeMonitorStartTask?.cancel()
+        wakeMonitorRestartTask?.cancel()
+        wakeMonitorRenewalTask?.cancel()
+        wakeMonitorStartTask = nil
+        wakeMonitorRestartTask = nil
+        wakeMonitorRenewalTask = nil
+        if audio.isWakeMonitoring {
+            audio.cancelRecognition()
+        }
+    }
+
+    private func scheduleWakePhraseRestart(
+        after nanoseconds: UInt64 = 350_000_000
+    ) {
+        guard handsFreeEnabled, wakeMonitorRestartTask == nil else { return }
+        wakeMonitorRenewalTask?.cancel()
+        wakeMonitorRenewalTask = nil
+        wakeMonitorRestartTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: nanoseconds)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.wakeMonitorRestartTask = nil
+            self.resumeWakePhraseMonitoring()
+        }
+    }
+
+    private func scheduleWakePhraseRecovery() {
+        wakeMonitorFailureCount = min(wakeMonitorFailureCount + 1, 5)
+        let delaySeconds = min(8, 1 << (wakeMonitorFailureCount - 1))
+        scheduleWakePhraseRestart(
+            after: UInt64(delaySeconds) * 1_000_000_000
+        )
+    }
+
+    private func scheduleWakePhraseRenewal() {
+        wakeMonitorRenewalTask?.cancel()
+        wakeMonitorRenewalTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 50_000_000_000)
+            } catch {
+                return
+            }
+            guard let self,
+                  self.canPhysicallyMonitorWakePhrase,
+                  self.audio.isWakeMonitoring
+            else { return }
+
+            self.wakeMonitorFailureCount = 0
+            self.audio.cancelRecognition()
+            self.scheduleWakePhraseRestart()
+        }
+    }
+
+    private func handleWakePhraseResult(_ match: WakePhraseMatch?) {
+        wakeMonitorRenewalTask?.cancel()
+        wakeMonitorRenewalTask = nil
+        guard handsFreeEnabled else { return }
+
+        guard let match else {
+            // Ambient speech is intentionally quarantined: it never reaches
+            // the prompt, trace, conversation, or Codex transport.
+            wakeMonitorFailureCount = 0
+            scheduleWakePhraseRestart()
+            return
+        }
+
+        wakeMonitorFailureCount = 0
+        NSSound(named: NSSound.Name("Tink"))?.play()
+        let command = match.command?.trimmingCharacters(in: .whitespacesAndNewlines)
+        liveTranscript = command ?? ""
+        prompt = ""
+
+        guard let command, !command.isEmpty else {
+            acknowledgeWakePhrase()
+            return
+        }
+
+        activateHandsFree()
+        let intent = strictVoiceIntent(in: command) ?? .utterance(command)
+        reduceConversation(.userIntent(intent, turnAvailability: turnAvailability))
+    }
+
+    private static func isRecoverableWakeMonitorError(
+        _ error: SpeechLayerError
+    ) -> Bool {
+        switch error {
+        case .audioConfigurationChanged, .recognitionFailed, .noSpeechDetected:
+            return true
+        default:
+            return false
+        }
     }
 
     private func handleHotKeyPress() {
@@ -1146,6 +1378,8 @@ final class AppModel: ObservableObject {
                 conversationTimerTask = nil
 
             case .cancelRecognition:
+                commandCaptureRecoveryTask?.cancel()
+                commandCaptureRecoveryTask = nil
                 if mayPreserveRecognitionForBargeIn {
                     preservedRecognitionForBargeIn = true
                     continue
@@ -1160,9 +1394,11 @@ final class AppModel: ObservableObject {
             case .stopSpeech:
                 audio.stopSpeaking()
 
-            case .suspendWakeMonitoring, .resumeWakeMonitoring:
-                // This build has explicit toggle/hotkey activation, not a wake model.
-                break
+            case .suspendWakeMonitoring:
+                suspendWakePhraseMonitoring()
+
+            case .resumeWakeMonitoring:
+                resumeWakePhraseMonitoring()
 
             case let .beginListening(purpose, epoch):
                 beginHandsFreeListening(purpose: purpose, epoch: epoch)
@@ -1248,7 +1484,9 @@ final class AppModel: ObservableObject {
                 return
             }
             do {
-                try self.audio.startPushToTalk()
+                try self.audio.startPushToTalk(
+                    enableVoiceProcessing: purpose == .correction
+                )
             } catch {
                 self.statusText = error.localizedDescription
             }
@@ -1269,6 +1507,34 @@ final class AppModel: ObservableObject {
             }
             guard let self, self.handsFreeEnabled else { return }
             self.reduceConversation(.listeningTimedOut(epoch: epoch))
+        }
+    }
+
+    private func scheduleCommandCaptureRecovery(epoch: UInt64) {
+        commandCaptureRecoveryTask?.cancel()
+        commandCaptureFailureCount = min(commandCaptureFailureCount + 1, 5)
+        let delayMilliseconds = min(
+            2_000,
+            250 * (1 << (commandCaptureFailureCount - 1))
+        )
+
+        commandCaptureRecoveryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(delayMilliseconds) * 1_000_000
+                )
+            } catch {
+                return
+            }
+            guard let self,
+                  self.handsFreeEnabled,
+                  self.conversationSession.state.epoch == epoch,
+                  case .listening = self.conversationSession.state.phase
+            else { return }
+
+            self.commandCaptureRecoveryTask = nil
+            self.statusText = "Restoring command listening…"
+            self.reduceConversation(.audioCaptureInterrupted(epoch: epoch))
         }
     }
 

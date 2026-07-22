@@ -18,13 +18,21 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     public var onPartialTranscript: ((String) -> Void)?
     public var onFinalTranscript: ((String) -> Void)?
     public var onListeningChanged: ((Bool) -> Void)?
+    public var onWakePhraseResult: ((WakePhraseMatch?) -> Void)?
+    public var onWakeMonitoringChanged: ((Bool) -> Void)?
     public var onSpeakingChanged: ((Bool) -> Void)?
     public var onError: ((SpeechLayerError) -> Void)?
     public var onSpeechOutputEvent: ((SpeechOutputEvent) -> Void)?
     public var onVoiceProcessingStateChanged: ((VoiceProcessingState) -> Void)?
 
     public private(set) var isListening = false
+    public private(set) var isWakeMonitoring = false
     public private(set) var isSpeaking = false
+
+    private enum RecognitionPurpose: Equatable {
+        case command
+        case wakePhrase
+    }
 
     private let audioEngine: AVAudioEngine
     private let speechRecognizer: SFSpeechRecognizer?
@@ -38,6 +46,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
 
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var recognitionPurpose: RecognitionPurpose?
     private var inputTapInstalled = false
     private var recognitionRequestEnded = false
     private var recognitionGeneration: UInt64 = 0
@@ -71,7 +80,9 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
 
     public init(
         localeIdentifier: String = "en-US",
-        contextualStrings: [String] = ["Codex", "SwiftUI", "Node.js", "App Server"]
+        contextualStrings: [String] = [
+            "Codex", "Hey Codex", "Hey Code X", "SwiftUI", "Node.js", "App Server"
+        ]
     ) {
         self.localeIdentifier = localeIdentifier
         self.contextualStrings = contextualStrings
@@ -171,12 +182,42 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
     }
 
     public func startPushToTalk() throws {
+        try startPushToTalk(enableVoiceProcessing: false)
+    }
+
+    public func startPushToTalk(enableVoiceProcessing: Bool) throws {
         // Barge-in is local and immediate; it never waits for recognition.
         stopSpeaking()
 
         if isListening {
             return
         }
+
+        try startRecognition(
+            purpose: .command,
+            enableVoiceProcessing: enableVoiceProcessing
+        )
+    }
+
+    /// Arms local phrase recognition without publishing ambient hypotheses as
+    /// command transcripts. Wake and command capture share this same engine,
+    /// input tap, and recognition lifecycle; they can never run concurrently.
+    public func startWakePhraseMonitoring() throws {
+        guard !isSpeaking, !isListening else { return }
+        if isWakeMonitoring {
+            return
+        }
+
+        try startRecognition(
+            purpose: .wakePhrase,
+            enableVoiceProcessing: false
+        )
+    }
+
+    private func startRecognition(
+        purpose: RecognitionPurpose,
+        enableVoiceProcessing: Bool
+    ) throws {
 
         // Invalidate a task that may still be finalizing from the prior press.
         cancelRecognition()
@@ -199,7 +240,11 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             )
         }
 
-        prepareVoiceProcessingIfRequested()
+        if enableVoiceProcessing {
+            prepareVoiceProcessingIfRequested()
+        } else {
+            try prepareStandardAudioGraphIfNeeded()
+        }
 
         let inputNode = audioEngine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
@@ -210,10 +255,14 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.requiresOnDeviceRecognition = true
+        // Dictation is the configuration already proven reliable for this
+        // Mac's live command capture. The wake gate remains local and strict;
+        // it only changes which transcripts may leave AudioCoordinator.
         request.taskHint = .dictation
         request.contextualStrings = contextualStrings
 
         recognitionRequest = request
+        recognitionPurpose = purpose
         recognitionRequestEnded = false
         latestTranscript = ""
         let sessionGeneration = recognitionGeneration
@@ -231,7 +280,8 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
                     transcript: transcript,
                     isFinal: isFinal,
                     errorDescription: errorDescription,
-                    generation: sessionGeneration
+                    generation: sessionGeneration,
+                    purpose: purpose
                 )
             }
         }
@@ -259,7 +309,12 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             )
         }
 
-        setListening(true)
+        switch purpose {
+        case .command:
+            setListening(true)
+        case .wakePhrase:
+            setWakeMonitoring(true)
+        }
     }
 
     public func stopPushToTalk() {
@@ -379,6 +434,53 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             updateVoiceProcessingState(.unavailable(error.localizedDescription))
         }
 
+        if suspendedWorkingAmbience {
+            finishWorkingAudioRouteRecovery()
+        }
+    }
+
+    /// Wake, push-to-talk, and the first post-wake command use Apple's proven
+    /// standard input graph. Voice processing is reserved for correction
+    /// capture, where its echo reference is required for natural barge-in.
+    /// Leaving the aggregate voice-processing graph enabled after correction
+    /// capture can make on-device Speech receive levels but no hypotheses.
+    private func prepareStandardAudioGraphIfNeeded() throws {
+        let inputNode = audioEngine.inputNode
+        guard inputNode.isVoiceProcessingEnabled else {
+            updateVoiceProcessingState(
+                passiveBargeInRequested ? .preparing : .disabled
+            )
+            return
+        }
+
+        let suspendedWorkingAmbience = audioEngine.isRunning
+            && workingAmbienceLoopScheduled
+            && !isListening
+            && !isSpeaking
+        if suspendedWorkingAmbience {
+            applyWorkingAudioEvent(.routeInvalidated)
+        }
+
+        guard !audioEngine.isRunning else {
+            throw SpeechLayerError.audioEngineStartFailed(
+                description: "The standard microphone graph could not be restored while audio was active."
+            )
+        }
+
+        do {
+            try inputNode.setVoiceProcessingEnabled(false)
+        } catch {
+            if suspendedWorkingAmbience {
+                finishWorkingAudioRouteRecovery()
+            }
+            throw SpeechLayerError.audioEngineStartFailed(
+                description: "The standard microphone graph could not be restored: \(error.localizedDescription)"
+            )
+        }
+
+        updateVoiceProcessingState(
+            passiveBargeInRequested ? .preparing : .disabled
+        )
         if suspendedWorkingAmbience {
             finishWorkingAudioRouteRecovery()
         }
@@ -691,7 +793,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         // Local graph setup can also publish a configuration notification.
         // If active audio is still running, there is nothing to rebuild. Idle
         // notifications likewise have no session owner to recover.
-        guard isListening || isSpeaking else {
+        guard isListening || isWakeMonitoring || isSpeaking else {
             if passiveBargeInRequested {
                 updateVoiceProcessingState(.preparing)
             }
@@ -731,14 +833,17 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         transcript: String?,
         isFinal: Bool,
         errorDescription: String?,
-        generation: UInt64
+        generation: UInt64,
+        purpose: RecognitionPurpose
     ) {
         guard generation == recognitionGeneration else { return }
 
         let transcript = transcript?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let transcript, !transcript.isEmpty {
             latestTranscript = transcript
-            applyWorkingAudioEvent(.humanSpeechChanged(true))
+            if purpose == .command {
+                applyWorkingAudioEvent(.humanSpeechChanged(true))
+            }
         }
 
         if isFinal {
@@ -747,7 +852,9 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             // the next session without this completion invalidating it.
             recognitionGeneration &+= 1
             invalidateRecognitionSession(cancelTask: false)
-            if let finalTranscript {
+            if purpose == .wakePhrase {
+                onWakePhraseResult?(finalTranscript.flatMap(WakePhraseMatcher.match))
+            } else if let finalTranscript {
                 onFinalTranscript?(finalTranscript)
             } else {
                 onError?(.noSpeechDetected)
@@ -756,12 +863,16 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         }
 
         if let errorDescription {
-            let finalTranscript = recognitionRequestEnded
+            let finalTranscript = purpose == .wakePhrase || recognitionRequestEnded
                 ? Self.nonEmpty(latestTranscript)
                 : nil
             recognitionGeneration &+= 1
             invalidateRecognitionSession(cancelTask: false)
-            if let finalTranscript {
+            if purpose == .wakePhrase, let finalTranscript {
+                onWakePhraseResult?(WakePhraseMatcher.match(finalTranscript))
+            } else if purpose == .wakePhrase {
+                onError?(.recognitionFailed(description: errorDescription))
+            } else if let finalTranscript {
                 onFinalTranscript?(finalTranscript)
             } else {
                 onError?(.recognitionFailed(description: errorDescription))
@@ -770,7 +881,9 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         }
 
         if let transcript, !transcript.isEmpty {
-            onPartialTranscript?(transcript)
+            if purpose == .command {
+                onPartialTranscript?(transcript)
+            }
             scheduleSilenceEndpoint(generation: generation)
         }
     }
@@ -784,13 +897,21 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             recognitionRequest?.endAudio()
             recognitionRequestEnded = true
         }
-        setListening(false)
+        switch recognitionPurpose {
+        case .command:
+            setListening(false)
+        case .wakePhrase:
+            setWakeMonitoring(false)
+        case nil:
+            break
+        }
         stopEngineIfIdle()
     }
 
     private func stopEngineIfIdle() {
         guard audioEngine.isRunning,
               !isListening,
+              !isWakeMonitoring,
               !isSpeaking,
               !workingAmbienceLoopScheduled
         else { return }
@@ -808,6 +929,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         }
         recognitionTask = nil
         recognitionRequest = nil
+        recognitionPurpose = nil
         recognitionRequestEnded = false
         latestTranscript = ""
         applyWorkingAudioEvent(.humanSpeechChanged(false))
@@ -823,7 +945,7 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
                 return
             }
             guard generation == recognitionGeneration,
-                  isListening,
+                  (isListening || isWakeMonitoring),
                   !latestTranscript.isEmpty
             else { return }
             stopPushToTalk()
@@ -844,9 +966,12 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
             else { return }
 
             let finalTranscript = Self.nonEmpty(latestTranscript)
+            let purpose = recognitionPurpose
             recognitionGeneration &+= 1
             invalidateRecognitionSession(cancelTask: true)
-            if let finalTranscript {
+            if purpose == .wakePhrase {
+                onWakePhraseResult?(finalTranscript.flatMap(WakePhraseMatcher.match))
+            } else if let finalTranscript {
                 onFinalTranscript?(finalTranscript)
             } else {
                 onError?(.noSpeechDetected)
@@ -865,6 +990,12 @@ public final class AudioCoordinator: NSObject, SpeechProviding {
         isListening = listening
         applyWorkingAudioEvent(.listeningChanged(listening))
         onListeningChanged?(listening)
+    }
+
+    private func setWakeMonitoring(_ monitoring: Bool) {
+        guard isWakeMonitoring != monitoring else { return }
+        isWakeMonitoring = monitoring
+        onWakeMonitoringChanged?(monitoring)
     }
 
     private func setSpeaking(_ speaking: Bool) {
